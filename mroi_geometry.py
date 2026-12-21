@@ -466,18 +466,56 @@ def measure_flyback_level(session, chunk=500, progress=None):
     width = int(scan_settings(session)['strip_px'][0])
     level = {k: np.concatenate([p[k] for p in parts])[:, None] for k in ('mean', 'median', 'baseline')}
     level.update(gaps=np.asarray(gaps, int), n_samples=int(sum(g1 - g0 for g0, g1 in gaps) * width),
-                 source=os.path.basename(raw))
+                 source=os.path.basename(raw), shifts=preprocessing_shifts(session))
     return level
+
+
+def preprocessing_shifts(session, n_frames=3):
+    """How much each PREPROCESSED movie in the session folder sits above the raw recording: {file name: counts}.
+
+    reshape_mrois_to_planes.py saves unsigned values since 2024-08, so when a recording holds any negative value it
+    adds the absolute value of the recording's minimum to EVERY pixel. That constant is in every F and Fneu value that
+    suite2p then extracts, and the flyback level, which is measured on the raw file, does not know about it. Movies
+    saved before the change are signed and unshifted (0). Each ``*_preprocd_olap<N>px.h5`` is compared with a
+    cut-and-butt of the first raw frames: one value everywhere is the shift, anything else is recorded as NaN
+    (unknown). Undistorted movies cannot be compared this way and are left out."""
+    import h5py
+    from ScanImageTiffReader import ScanImageTiffReader
+    rows = scan_settings(session)['rows']
+    with ScanImageTiffReader(raw_file(session)) as reader:
+        raw = reader.data(beg=0, end=n_frames).astype(np.int64)
+    out = {}
+    for path in sorted(glob.glob(os.path.join(session, '*_preprocd_olap*px.h5'))):
+        m = re.search(r'_preprocd_olap(\d+)px\.h5$', path)
+        try:
+            with h5py.File(path, 'r') as f:
+                pre = np.asarray(f['data'][:n_frames]).astype(np.int64)
+            plane = np.stack([cut_and_butt([fr[y0:y1] for y0, y1 in rows], int(m.group(1))) for fr in raw])
+            diff = np.unique(pre - plane) if pre.shape == plane.shape else np.array([])
+            out[os.path.basename(path)] = float(diff[0]) if diff.size == 1 else float('nan')
+        except (OSError, KeyError, ValueError) as e:
+            warn('could not compare %s with the raw recording (%s: %s)' % (os.path.basename(path), type(e).__name__, e))
+            out[os.path.basename(path)] = float('nan')
+    return out
 
 
 def save_flyback_level(path, level):
     """Write a flyback-level file (see sessionio.load_additive_level): ``mean``, ``baseline`` and ``median``
-    (n_frames, n_planes) float32, ``gaps``, ``n_samples``, ``source``."""
+    (n_frames, n_planes) float32, ``gaps``, ``n_samples``, ``source``, and the shift of each preprocessed movie
+    against the raw recording (``shift_files``, ``shift_values``; see preprocessing_shifts). Shifts already recorded
+    in an existing file at ``path`` are kept unless ``level['shifts']`` names the same movie again."""
     arrays = {k: np.asarray(level[k], np.float32) for k in ('mean', 'median', 'baseline')}
     arrays = {k: (v[:, None] if v.ndim == 1 else v) for k, v in arrays.items()}
+    shifts = {}
+    if os.path.isfile(path):
+        with np.load(path, allow_pickle=False) as old:
+            if 'shift_files' in old.files:
+                shifts.update(zip([str(s) for s in old['shift_files']], [float(v) for v in old['shift_values']]))
+    shifts.update({str(k): float(v) for k, v in (level.get('shifts') or {}).items()})
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     np.savez(path, gaps=np.asarray(level['gaps'], int), n_samples=int(level['n_samples']),
-             source=str(level.get('source', '')), **arrays)
+             source=str(level.get('source', '')), shift_files=np.array(list(shifts), dtype=str),
+             shift_values=np.array(list(shifts.values()), dtype=float), **arrays)
     return path
 
 
@@ -1220,6 +1258,11 @@ def main():
               % (base.mean(), base.std(), base.min(), base.max()))
         print('   display light (level - baseline):    mean %6.1f counts, SD %.2f | in ten equal parts of the recording: %s'
               % ((mean - base).mean(), (mean - base).std(), ' '.join('%.1f' % v.mean() for v in np.array_split(mean - base, 10))))
+        for name, value in level['shifts'].items():
+            print('   preprocessed movie %s sits %s the raw recording'
+                  % (name.split('_preprocd_')[-1], 'an UNKNOWN amount above' if np.isnan(value) else '%+.0f counts above' % value))
+        if not level['shifts']:
+            print('   no preprocessed movie in the session folder: its shift against the raw recording is unknown')
         print('saved %s' % out)
     elif a.ramp_checks:
         print_ramp_checks(ramp_checks(session))

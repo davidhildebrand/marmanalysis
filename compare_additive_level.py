@@ -94,11 +94,13 @@ def main():
 
     # ---- 1) the level itself -----------------------------------------------------------------------------------------
     info = tables['full'][1]['additive_level']
-    full, _ = sessionio.load_additive_level(session, n_frames=n_frames, mode='full')
+    full, _ = sessionio.load_additive_level(session, n_frames=n_frames, mode='full', shift=0.0)      # in raw counts
     light, _ = sessionio.load_additive_level(session, n_frames=n_frames, mode='light')
     last = int(ctx['stimlog']['acqfr_stim_i'].max()) + ctx['n_samp_stim'] + ctx['n_samp_isi']
     print('\n=== 1) the additive level (%s) ===' % os.path.basename(info['file']))
     print('stimulus program: frames 0 to %d of %d' % (last, n_frames))
+    print('the extraction read %s, which sits %+.0f counts above the raw recording (added to "full")'
+          % (info['source'], info['shift']))
     print('%-34s %10s %10s %12s | %-52s' % ('', 'mean', 'SD', 'after the', 'locked to the stimulus? (stimulus minus pre-stimulus)'))
     print('%-34s %10s %10s %12s | %10s %12s %10s %12s' % ('during the program, counts', '', 'per frame', 'program', 'mean',
                                                          'SD of cond', 'chance', 'split-half r'))

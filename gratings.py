@@ -263,7 +263,8 @@ def process_session(session_path, metric='Fzsc', variant=None, baseline_method='
     if additive_level != 'none':
         level, level_info = sessionio.load_additive_level(
             session_path, n_frames=s2p['Frois'].shape[1], mode=additive_level,
-            smooth_sec=additive_level_smooth_sec, framerate=md['framerate'])
+            smooth_sec=additive_level_smooth_sec, framerate=md['framerate'],
+            source=sessionio.extraction_source(s2p['ops']))
     traces = sessionio.compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method,
                                                     additive_level=level)
 

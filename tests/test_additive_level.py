@@ -61,11 +61,12 @@ def test_a_wandering_baseline_is_followed_frame_by_frame_and_kept_apart_from_the
     assert abs(np.corrcoef(light, wander)[0, 1]) < 0.4                  # the light does not
 
 
-def session_with_level(tmp_path, mean, baseline):
+def session_with_level(tmp_path, mean, baseline, shifts=None):
     session = tmp_path / 'Animal' / '20200101d' / '120000tUTC_SP_test'
-    session.mkdir(parents=True)
+    session.mkdir(parents=True, exist_ok=True)
     mg.save_flyback_level(str(session / 'acq_00001_flyback_level.npz'),
-                          {'mean': mean, 'median': baseline + 4.0, 'baseline': baseline, 'gaps': [(44, 56)], 'n_samples': 768})
+                          {'mean': mean, 'median': baseline + 4.0, 'baseline': baseline, 'gaps': [(44, 56)], 'n_samples': 768,
+                           'shifts': {'old_signed.h5': 0.0} if shifts is None else shifts})
     return str(session)
 
 
@@ -77,8 +78,8 @@ def test_load_additive_level_modes_smoothing_and_refusals(tmp_path):
     mean = baseline + light + rng.normal(0, 1.5, n)
     session = session_with_level(tmp_path, mean, baseline)
 
-    full, info = sessionio.load_additive_level(session, n_frames=n, mode='full')
-    assert np.allclose(full, mean, atol=1e-4) and info['mode'] == 'full'
+    full, info = sessionio.load_additive_level(session, n_frames=n, mode='full', source='old_signed.h5')
+    assert np.allclose(full, mean, atol=1e-4) and info['mode'] == 'full' and info['shift'] == 0.0
     assert abs(info['mean_light'] - light.mean()) < 0.5 and abs(info['mean_baseline'] - baseline.mean()) < 1e-3
     only_light, _ = sessionio.load_additive_level(session, n_frames=n, mode='light')
     assert np.allclose(only_light, mean - baseline, atol=1e-4)           # the baseline wander stays out of it
@@ -97,6 +98,38 @@ def test_load_additive_level_modes_smoothing_and_refusals(tmp_path):
     empty.mkdir(parents=True)
     with pytest.raises(FileNotFoundError):
         sessionio.load_additive_level(str(empty))
+
+
+def test_full_mode_adds_the_shift_of_the_preprocessed_movie_and_refuses_when_it_is_unknown(tmp_path):
+    """The reshape step adds a constant to every saved value when a recording holds negative values. 'full' must
+    subtract it together with the level, per movie, and must not guess: an unknown shift is an error. 'light' is a
+    difference of two raw quantities and needs no shift."""
+    n = 50
+    baseline, mean = np.full(n, BASELINE), np.full(n, BASELINE + 30.0)
+    shifts = {'acq_preprocd_olap12px.h5': 0.0, 'acq_preprocd_olap02px.h5': 109.0, 'acq_preprocd_bad.h5': float('nan')}
+    session = session_with_level(tmp_path, mean, baseline, shifts)
+
+    unshifted, _ = sessionio.load_additive_level(session, mode='full', source='acq_preprocd_olap12px.h5')
+    shifted, info = sessionio.load_additive_level(session, mode='full', source='/any/folder/acq_preprocd_olap02px.h5')
+    assert np.allclose(unshifted, 0.0) and np.allclose(shifted, 109.0) and info['shift'] == 109.0
+    given, _ = sessionio.load_additive_level(session, mode='full', shift=42.0)
+    assert np.allclose(given, 42.0)
+    for unknown in (dict(), dict(source='never_measured.h5'), dict(source='acq_preprocd_bad.h5')):
+        with pytest.raises(ValueError, match='sits above the raw'):
+            sessionio.load_additive_level(session, mode='full', **unknown)
+    light, _ = sessionio.load_additive_level(session, mode='light', source='never_measured.h5')
+    assert np.allclose(light, 30.0)
+
+    # writing the file again for another movie keeps the shifts already recorded
+    mg.save_flyback_level(os.path.join(session, 'acq_00001_flyback_level.npz'),
+                          {'mean': mean, 'median': baseline, 'baseline': baseline, 'gaps': [(44, 56)], 'n_samples': 768,
+                           'shifts': {'acq_preprocd_undist_crossfade.h5': 72.0}})
+    again, _ = sessionio.load_additive_level(session, mode='full', source='acq_preprocd_olap02px.h5')
+    new, _ = sessionio.load_additive_level(session, mode='full', source='acq_preprocd_undist_crossfade.h5')
+    assert np.allclose(again, 109.0) and np.allclose(new, 72.0)
+    assert sessionio.extraction_source({'h5py': ['/data/x/acq_preprocd_olap02px.h5']}) == 'acq_preprocd_olap02px.h5'
+    assert sessionio.extraction_source({'h5py': [], 'tiff_list': ['a.tif']}) == 'a.tif'
+    assert sessionio.extraction_source({}) is None
 
 
 def test_subtracting_the_level_removes_a_shared_offset_and_is_off_by_default():
