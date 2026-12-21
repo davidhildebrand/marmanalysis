@@ -481,12 +481,12 @@ def preprocessing_shifts(session, n_frames=3):
     """How each PREPROCESSED movie in the session folder relates to the raw recording:
     {file name: {'shift': counts added to every pixel, 'dtype': its data type, 'written': its modification time}}.
 
-    reshape_mrois_to_planes.py saves unsigned values since 2024-08, so when a recording holds any negative value it
-    adds the absolute value of the recording's minimum to EVERY pixel, and suite2p then halves the unsigned movie
-    (movie_scale). So F from such a movie is ``0.5 * (raw + shift)``, while the flyback level is measured in raw
-    counts. Movies saved before the change are signed and unshifted. Each ``*_preprocd_olap<N>px.h5`` is compared with
-    a cut-and-butt of the first raw frames: one value everywhere is the shift, anything else is recorded as NaN
-    (unknown). Undistorted movies cannot be compared this way and are left out."""
+    From 2024-08 to 2026-12 reshape_mrois_to_planes.py saved unsigned values: when a recording held any negative
+    value it added the absolute value of the recording's minimum to EVERY pixel, and suite2p then halves the unsigned
+    movie (movie_scale). So F from such a movie is ``0.5 * (raw + shift)``, while the flyback level is measured in raw
+    counts. Movies saved before and after that period are signed and unshifted. Each ``*_preprocd_olap<N>px.h5`` is
+    compared with a cut-and-butt of the first raw frames: one value everywhere is the shift, anything else is
+    recorded as NaN (unknown). Undistorted movies cannot be compared this way and are left out."""
     import h5py
     from ScanImageTiffReader import ScanImageTiffReader
     rows = scan_settings(session)['rows']

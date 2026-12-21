@@ -29,7 +29,14 @@ parser.add_argument('source',
 parser.add_argument('-o', '--overlap', type=int, default=0,
                     help='Overlapping pixels between MROIs. [optional, default: 0]')
 parser.add_argument('-fv', '--fill_value', type=int, default=0,
-                    help='Intensity value with which to fill empty regions. [optional, default: 0, type: uint16]')
+                    help='Intensity value with which to fill empty regions, in the output data type. '
+                         '[optional, default: 0]')
+parser.add_argument('--output_dtype', default='int16', choices=['int16', 'uint16'],
+                    help="Data type of the saved movie. 'int16' (default since 2026-12) saves the values as recorded: "
+                         "ScanImage data is signed 16-bit, negative values included, nothing is added and suite2p "
+                         "reads it unchanged. 'uint16' is the behavior from 2024-08 to 2026-12: the absolute value of "
+                         "the recording's minimum is added to EVERY pixel so that nothing is negative, and suite2p "
+                         "then halves the unsigned movie, so F becomes 0.5 x (raw + shift). [optional, default: int16]")
 parser.add_argument('--undistort', action='store_true',
                     help='Undo the resonant-axis sinusoid and the odd/even line offset on each strip first, then place '
                          'the strips to a fraction of a pixel and combine their overlaps as --overlap_mode says (see '
@@ -238,16 +245,18 @@ else:
 
 if np.any(np.isnan(volume)):
     warn('Empty regions (NaNs) found in processed volume, ' +
-         'filling with pixels with intensity {} (uint16).'.format(fill_value))
+         'filling with pixels with intensity {} ({}).'.format(fill_value, opts.output_dtype))
     volume = np.nan_to_num(volume, nan=fill_value)
 
-final_dtype = np.uint16
+# Signed 16-bit by default: the raw data is signed 16-bit, so its values fit as they are and nothing has to be added.
+# With the unsigned type any negative value forces a shift of the whole movie (see --output_dtype).
+final_dtype = np.dtype(opts.output_dtype).type
 output_shift = 0.0  # what is added to every saved value below: recorded, because it moves the zero of every F trace
 if np.any(volume < np.iinfo(final_dtype).min):
+    output_shift = float(np.iinfo(final_dtype).min - np.min(volume))  # just enough to bring the minimum into range
     warn('Intensity values below the minimum ({} < {}), '.format(np.min(volume), np.iinfo(final_dtype).min) +
-         'adjusted by adding absolute value of minimum value to all pixels.')
-    output_shift = float(np.abs(np.min(volume)))
-    volume = volume + np.abs(np.min(volume))
+         'adjusted by adding {} to all pixels.'.format(output_shift))
+    volume = volume + output_shift
 if np.any(volume > np.iinfo(final_dtype).max):
     warn('Intensity values above maximum ({} > {}) clipped.'.format(np.max(volume), np.iinfo(final_dtype).max))
     volume = np.clip(volume, np.iinfo(final_dtype).min, np.iinfo(final_dtype).max)
@@ -264,9 +273,10 @@ md_str = json.dumps(md, default=json_serializer)
 sp = source_path + os.path.sep
 
 if flyback_level is not None:
-    # The level is in raw counts. The saved movie sits ``output_shift`` above the raw recording and is unsigned, which
-    # suite2p halves on reading. Both facts are recorded against the movie's file names, with the time of writing, so
-    # that the level can be put into the units of an extraction later (sessionio.load_additive_level).
+    # The level is in raw counts. The saved movie sits ``output_shift`` above the raw recording (0 for signed output)
+    # and suite2p halves it on reading if it is unsigned. Both facts are recorded against the movie's file names, with
+    # the time of writing, so that the level can be put into the units of an extraction later
+    # (sessionio.load_additive_level).
     try:
         from time import time
         flyback_level['movies'] = {source_name + '_preprocd_' + preproc_tag + ext:
@@ -320,7 +330,9 @@ if p['save']['mean']:
 
     volume_mean = np.mean(volume, axis=0)
     pl, ph = np.percentile(volume_mean, [1, 99.9])
-    volume_mean_rescale = img_as_ubyte(rescale_intensity(volume_mean, in_range=(pl, ph)))
+    # out_range is given explicitly: with a negative lower percentile (signed data, dark pixels below zero) the default
+    # output range becomes -1 to 1 and img_as_ubyte then clips the lower half of the picture to black.
+    volume_mean_rescale = img_as_ubyte(rescale_intensity(volume_mean, in_range=(pl, ph), out_range=(0.0, 1.0)))
 
     if os.path.isfile(save_path_mean) and p['overwrite_warn']:
         warn('Preprocessed mean image already exists, overwriting ({}).'.format(save_path_mean))
@@ -330,13 +342,15 @@ if p['save']['mean']:
     if np.median(volume_mean_rescale) < 20:
         save_path_mean_rescaled = sp + source_name + '_preprocd_' + preproc_tag + '_mean_rescaled.png'
 
-        subvolume = volume[0:np.min([500, volume.shape[0]]).astype(int)]
+        # float32, and out_range given explicitly, for the same reason as above: signed frames with negative values
+        # would otherwise be rescaled into a range whose lower half img_as_ubyte clips to black.
+        subvolume = volume[0:np.min([500, volume.shape[0]]).astype(int)].astype(np.float32)
         high = 100.0
         while np.median(volume_rescale_mean) < 20 and high > 0:
             high = high - 0.5
             print('Rescaling mean image. (median = {}, high = {})'.format(np.median(volume_mean_rescale), high))
             pl, ph = np.percentile(subvolume, [0, high])
-            volume_rescale = img_as_ubyte(rescale_intensity(subvolume, in_range=(pl, ph)))
+            volume_rescale = img_as_ubyte(rescale_intensity(subvolume, in_range=(pl, ph), out_range=(0.0, 1.0)))
             volume_rescale_mean = np.mean(volume_rescale, axis=0)
 
         if os.path.isfile(save_path_mean_rescaled) and p['overwrite_warn']:

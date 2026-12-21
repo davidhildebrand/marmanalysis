@@ -514,11 +514,11 @@ def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0
                histogram peak of the flyback samples, which photons do not move). Traces keep the baseline they have
                always had, wander included, so a with-and-without comparison isolates the effect of the light.
 
-    Units. The level is measured on the RAW recording, but F is not always in raw counts: reshape_mrois_to_planes.py
-    has saved unsigned values since 2024-08, adding the absolute value of the recording's minimum to every pixel
-    (``shift``, about 100 counts), and suite2p HALVES unsigned input (``scale`` 0.5). So ``F = scale * (raw + shift)``
-    and what is subtracted is ``scale * (level + shift)`` for 'full' and ``scale * light`` for 'light'. The two numbers
-    are resolved, first hit wins, from
+    Units. The level is measured on the RAW recording, but F is not always in raw counts: from 2024-08 to 2026-12
+    reshape_mrois_to_planes.py saved unsigned values, adding the absolute value of the recording's minimum to every
+    pixel (``shift``, about 100 counts), and suite2p HALVES unsigned input (``scale`` 0.5). So
+    ``F = scale * (raw + shift)`` and what is subtracted is ``scale * (level + shift)`` for 'full' and
+    ``scale * light`` for 'light'. The two numbers are resolved, first hit wins, from
       1. ``scale`` and ``shift`` given here
       2. the level file's record for the extraction ``variant`` (its suite2p folder name), measured from the
          extraction's own mean image (mroi_geometry.extraction_calibrations)
