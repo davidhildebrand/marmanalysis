@@ -25,8 +25,13 @@ odd/even lines aligned, seam position and row offset applied to a fraction of a 
 the two copies are combined as chosen: 'crossfade', 'split', 'average', 'left' or 'right'. The blending modes warn (or
 raise) when the two copies do not agree, which means the seam position is wrong.
 
+(6) MEASURES THE ADDITIVE LEVEL of every frame from the beam-blanked flyback rows between the strips: the detector
+offset plus the light of the stimulus display (measure_flyback_level, --flyback-level). Nothing here subtracts it; the
+opt-in subtraction lives in sessionio (load_additive_level, ``additive_level='light'`` or ``'full'``).
+
 Run:  .venv/bin/python marmanalysis/mroi_geometry.py --session Curly20231103d162355tUTC [--frames 300]
       .venv/bin/python marmanalysis/mroi_geometry.py --session Cadbury20221016d --stitch --overlap-mode crossfade
+      .venv/bin/python marmanalysis/mroi_geometry.py --session Cadbury20221016d --flyback-level
 Writes output/mroi_geometry_<slug>_<UTC>.png or output/mroi_stitch_<slug>_mode-<mode>_seam-<seam>_<UTC>.png and prints
 the measurements.
 """
@@ -360,19 +365,27 @@ def edge_gain(mean_strips, dark=0.0, floor=0.05):
     return np.clip(np.nan_to_num(g, nan=1.0), floor, 1.0)
 
 
-def flyback_gaps(session, margin=4):
-    """Row ranges of the flyback lines between strips, where the beam is blanked: [(first, last + 1), ...]."""
-    rows = scan_settings(session)['rows']
+def gaps_between(rows, margin=4):
+    """Row ranges of the flyback lines between strips, where the beam is blanked: [(first, last + 1), ...].
+    ``rows`` are the strips' (first, last + 1) rows in the raw frame, in any order; ``margin`` rows next to each
+    strip are left out."""
+    rows = sorted((int(a), int(b)) for a, b in rows)
     return [(rows[i][1] + margin, rows[i + 1][0] - margin) for i in range(len(rows) - 1)
             if rows[i + 1][0] - rows[i][1] > 2 * margin + 2]
 
 
+def flyback_gaps(session, margin=4):
+    """Row ranges of the flyback lines between a session's strips (see gaps_between)."""
+    return gaps_between(scan_settings(session)['rows'], margin)
+
+
 def additive_level(frames, gaps, statistic='mean'):
     """The level a pixel reads with no fluorescence, per frame: ``statistic`` of the flyback rows of raw frames
-    (n, H, W). Use the MEAN. It is the detector offset plus any light that does not come from the beam (ambient light,
-    the stimulus monitor). That light arrives as sparse events, so it lifts the mean of the flyback rows and of every
-    tissue pixel alike while leaving the median where it was: in Cadbury20221016d152643tUTC the mean sits about 23
-    counts above the median for as long as the stimulus program runs."""
+    (n, H, W). Use the MEAN. It is the detector baseline plus any light that does not come from the beam (ambient
+    light, the stimulus monitor). That light arrives as photon events on the high side of the distribution, so it
+    lifts the mean of the flyback rows and of every tissue pixel alike. The median moves much less and is neither the
+    level nor the baseline: in Cadbury20221016d152643tUTC the mean sits about 25 counts above the median for as long
+    as the stimulus program runs, and the median itself about 5 counts above the baseline (see histogram_peak)."""
     if not gaps:
         return np.zeros(len(frames))
     fly = np.concatenate([frames[:, g0:g1].reshape(len(frames), -1) for g0, g1 in gaps], axis=1)
@@ -392,6 +405,80 @@ def dark_level(session, n_frames=300, seed=0, statistic='mean', chunk=4):
         levels = [additive_level(reader.data(beg=int(b_), end=int(b_) + chunk).astype(np.float32), gaps, statistic)
                   for b_ in starts]
     return float(np.mean(np.concatenate(levels)))
+
+
+def histogram_peak(samples, half_width=8, smooth=5):
+    """Where the histogram of whole-number ``samples`` peaks, to a fraction of a count: the value a detector sample
+    takes when NO photon arrives (the baseline of the detector and digitizer). Photons only add a tail on the high
+    side, so the peak stays put while the mean rises and the median creeps up with it: in
+    Cadbury20221016d152643tUTC the flyback rows read mean 0, median -25, peak -30 with the stimulus display on and
+    mean -30, median -31, peak -32 after it switched off. A parabola is fitted to the log counts around the highest
+    (lightly smoothed) bin."""
+    v = np.rint(np.asarray(samples).ravel()).astype(np.int64)
+    v0 = int(v.min())
+    h = np.bincount(v - v0)
+    k = int(np.argmax(np.convolve(h, np.ones(smooth) / smooth, 'same')))
+    a, b = max(k - half_width, 0), min(k + half_width + 1, h.size)
+    if b - a < 3:
+        return float(k + v0)
+    x = np.arange(a, b, dtype=float)
+    p = np.polyfit(x - k, np.log(np.maximum(h[a:b], 0.5)), 2)
+    if p[0] >= 0 or abs(p[1] / (2 * p[0])) > half_width:               # no clear maximum: keep the highest bin
+        return float(k + v0)
+    return float(k + v0 - p[1] / (2 * p[0]))
+
+
+def flyback_level_of_frames(frames, gaps, chunk=500):
+    """The additive level of EVERY frame of ``frames`` (n, H, W; any array or view, read in runs of ``chunk`` frames),
+    from its flyback rows: a dict of three float32 arrays (n,).
+      mean      the level to subtract: everything a pixel reads that is not fluorescence
+      baseline  the histogram peak (histogram_peak): the detector and digitizer baseline, which wanders by a few counts
+      median    kept for reference. It is NOT the baseline: it rides up with the light
+    ``mean - baseline`` is the light that does not come from the beam, i.e. the stimulus display."""
+    n = len(frames)
+    out = {k: np.zeros(n, np.float32) for k in ('mean', 'median', 'baseline')}
+    if not gaps:
+        return out
+    for f0 in range(0, n, chunk):
+        block = frames[f0:f0 + chunk]
+        fly = np.concatenate([block[:, g0:g1].reshape(len(block), -1) for g0, g1 in gaps], axis=1)   # copies these rows only
+        out['mean'][f0:f0 + chunk] = fly.mean(axis=1)
+        out['median'][f0:f0 + chunk] = np.median(fly, axis=1)
+        out['baseline'][f0:f0 + chunk] = [histogram_peak(row) for row in fly]
+    return out
+
+
+def measure_flyback_level(session, chunk=500, progress=None):
+    """The additive level of every frame of a session's RAW recording (single plane): a dict with ``mean``,
+    ``baseline`` and ``median`` (n_frames, 1; see flyback_level_of_frames), the flyback ``gaps``, the number of
+    flyback samples per frame and the source file. Reads the raw file in runs of ``chunk`` frames."""
+    from ScanImageTiffReader import ScanImageTiffReader
+    gaps, raw = flyback_gaps(session), raw_file(session)
+    if not gaps:
+        raise RuntimeError('no flyback rows between the strips of %s: nothing to measure the additive level from' % session)
+    parts = []
+    with ScanImageTiffReader(raw) as reader:
+        total = reader.shape()[0]
+        for f0 in range(0, total, chunk):
+            parts.append(flyback_level_of_frames(reader.data(beg=f0, end=min(f0 + chunk, total)), gaps, chunk))
+            if progress:
+                progress(min(f0 + chunk, total), total)
+    width = int(scan_settings(session)['strip_px'][0])
+    level = {k: np.concatenate([p[k] for p in parts])[:, None] for k in ('mean', 'median', 'baseline')}
+    level.update(gaps=np.asarray(gaps, int), n_samples=int(sum(g1 - g0 for g0, g1 in gaps) * width),
+                 source=os.path.basename(raw))
+    return level
+
+
+def save_flyback_level(path, level):
+    """Write a flyback-level file (see sessionio.load_additive_level): ``mean``, ``baseline`` and ``median``
+    (n_frames, n_planes) float32, ``gaps``, ``n_samples``, ``source``."""
+    arrays = {k: np.asarray(level[k], np.float32) for k in ('mean', 'median', 'baseline')}
+    arrays = {k: (v[:, None] if v.ndim == 1 else v) for k, v in arrays.items()}
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    np.savez(path, gaps=np.asarray(level['gaps'], int), n_samples=int(level['n_samples']),
+             source=str(level.get('source', '')), **arrays)
+    return path
 
 
 RAMP_MODES = ('select', 'correct', 'none')
@@ -1115,9 +1202,26 @@ def main():
                          "where strips overlap, 'correct' flat-fields every frame, 'none' ignores it (see stitch_plan)")
     ap.add_argument('--ramp-checks', action='store_true',
                     help='measure whether the ramp is a fixed, purely multiplicative gain (what --ramp correct assumes)')
+    ap.add_argument('--flyback-level', action='store_true',
+                    help='measure the additive level (detector offset plus display light) of every raw frame from the '
+                         'flyback rows and write output/flyback_level/<slug>_flyback_level_<UTC>.npz, the file the '
+                         'optional additive-level subtraction reads (sessionio.load_additive_level)')
     a = ap.parse_args()
     session = a.session if os.path.isdir(a.session) else paths.session(a.session)
-    if a.ramp_checks:
+    if a.flyback_level:
+        level = measure_flyback_level(session)
+        slug = sessionio.session_slug(session)
+        out = save_flyback_level(paths.output('flyback_level', '%s%s_%s.npz' % (slug, sessionio.FLYBACK_LEVEL_TAG, STAMP)), level)
+        mean, base = level['mean'][:, 0], level['baseline'][:, 0]
+        print('%s: %d frames, %d flyback samples per frame' % (slug, mean.size, level['n_samples']))
+        print('   additive level (flyback mean):       mean %6.1f counts, SD %.2f, range %.1f to %.1f'
+              % (mean.mean(), mean.std(), mean.min(), mean.max()))
+        print('   detector baseline (histogram peak):  mean %6.1f counts, SD %.2f, range %.1f to %.1f'
+              % (base.mean(), base.std(), base.min(), base.max()))
+        print('   display light (level - baseline):    mean %6.1f counts, SD %.2f | in ten equal parts of the recording: %s'
+              % ((mean - base).mean(), (mean - base).std(), ' '.join('%.1f' % v.mean() for v in np.array_split(mean - base, 10))))
+        print('saved %s' % out)
+    elif a.ramp_checks:
         print_ramp_checks(ramp_checks(session))
     elif a.stitch:
         stitch_report(session, a.overlap_mode, a.seam, a.frames, a.min_agreement, a.on_disagreement, not a.no_subpixel,

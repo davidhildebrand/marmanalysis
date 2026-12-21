@@ -465,11 +465,81 @@ def load_suite2p(session_path, variant=None, threshold_cellprob=0.0):
     }
 
 
+# The additive level of a recording: what a pixel reads with NO fluorescence, per raw frame. It has two parts: the
+# baseline of the detector and digitizer (about -30 counts, wandering by a few counts) and light that does not come
+# from the beam, which in these recordings is the stimulus display (20 to 30 counts while the display is on). Both are
+# measured from the beam-blanked flyback rows between the mROI strips (mroi_geometry.measure_flyback_level) and kept
+# in a small file: written next to the data by reshape_mrois_to_planes.py, or into <output>/flyback_level by
+# ``mroi_geometry.py --session <slug> --flyback-level`` for sessions that were preprocessed before.
+FLYBACK_LEVEL_TAG = '_flyback_level'
+ADDITIVE_LEVEL_MODES = ('none', 'light', 'full')
+
+
+def flyback_level_file(session_path):
+    """The session's flyback-level file, or None: the one in the session folder (written by the reshape step), else
+    the newest one for this session in <output>/flyback_level."""
+    hits = sorted(glob.glob(os.path.join(session_path, '*' + FLYBACK_LEVEL_TAG + '.npz')))
+    if not hits:
+        hits = sorted(glob.glob(paths.output('flyback_level', session_slug(session_path) + FLYBACK_LEVEL_TAG + '_*.npz')))
+    return hits[-1] if hits else None
+
+
+def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0, framerate=None, plane=0):
+    """The level to subtract from every fluorescence trace of a session, one value per frame, and what it is made of.
+
+    ``mode``:
+      'full'   the whole additive level: the mean of the flyback rows of each frame. After subtraction zero means no
+               fluorescence. Removes the display light AND the detector baseline with its slow wander.
+      'light'  only what the stimulus display adds: the level minus the detector baseline of the same frame (the
+               histogram peak of the flyback samples, which photons do not move). Traces keep the baseline they have
+               always had, wander included, so a with-and-without comparison isolates the effect of the light.
+    ``smooth_sec`` > 0 replaces the per-frame level by its running median over that many seconds (needs
+    ``framerate``): less measurement noise added to the traces, steps such as the display switching off are kept,
+    changes faster than the window are not followed.
+
+    Returns (level, info): ``level`` float (n_frames,), ``info`` a dict with the file, the mode, and the mean
+    level, baseline and light over the recording. Raises FileNotFoundError when the session has no flyback-level
+    file and ValueError when its length is not ``n_frames``: the level is never guessed or cropped."""
+    if mode not in ADDITIVE_LEVEL_MODES or mode == 'none':
+        raise ValueError("mode must be 'light' or 'full', got %r" % (mode,))
+    path = flyback_level_file(session_path)
+    if path is None:
+        raise FileNotFoundError(
+            'No flyback-level file for %s. Measure it from the raw recording with '
+            '`python mroi_geometry.py --session <session> --flyback-level`.' % session_path)
+    with np.load(path, allow_pickle=False) as z:
+        if 'baseline' not in z.files:
+            raise ValueError('%s has no per-frame baseline: measure the flyback level again.' % os.path.basename(path))
+        mean, baseline = np.asarray(z['mean'], float), np.asarray(z['baseline'], float)
+    if mean.ndim == 2:
+        mean, baseline = mean[:, plane], baseline[:, plane]
+    if n_frames is not None and mean.size != n_frames:
+        raise ValueError('%s holds %d frames but the traces have %d: the level cannot be matched frame by frame.'
+                         % (os.path.basename(path), mean.size, n_frames))
+    level = mean - baseline if mode == 'light' else mean.copy()
+    if smooth_sec and smooth_sec > 0:
+        if not framerate:
+            raise ValueError('smooth_sec needs the framerate')
+        from scipy.ndimage import median_filter
+        size = max(3, int(round(smooth_sec * framerate)) | 1)                # odd, at least 3 frames
+        level = median_filter(level, size=size, mode='nearest')
+    info = {'file': path, 'mode': mode, 'smooth_sec': float(smooth_sec or 0.0),
+            'mean_level': float(mean.mean()), 'mean_baseline': float(baseline.mean()),
+            'mean_light': float((mean - baseline).mean()), 'mean_subtracted': float(level.mean())}
+    return level, info
+
+
 def compute_fluorescence_metrics(frois, framerate, window=60, method='medianbw',
-                                 fneu=None, neucoeff=0.7, neuropil_subtract=True):
+                                 fneu=None, neucoeff=0.7, neuropil_subtract=True, additive_level=None):
     """Baseline F0 and the dF/F + z-scored traces from raw ROI fluorescence.
     Replicates analysis_for_images.py:985-994 (images use method='medianbw', dots use 'meanbw').
     Returns {'FdFF', 'Fzsc', 'F0', 'Fraw'}.
+
+    Additive level (opt-in, OFF by default). ``additive_level`` is one value per frame (load_additive_level): the
+    stimulus-display light, with or without the detector baseline, which sit in every pixel and therefore in every
+    ROI and neuropil trace alike. When given it is subtracted from ``frois`` and ``fneu`` first, before the neuropil
+    correction and the baseline. It is a uniform offset per frame, never a gain: no value is rescaled. With ``None``
+    nothing changes.
 
     Neuropil correction (opt-out). When ``neuropil_subtract`` is True AND a neuropil trace ``fneu`` is
     provided, the ROI trace is corrected as ``Fc = F - neucoeff * (Fneu - median(Fneu))`` BEFORE the
@@ -485,6 +555,13 @@ def compute_fluorescence_metrics(frois, framerate, window=60, method='medianbw',
     applied regardless of ``neuropil_subtract``, and ``Fraw is frois``. Set ``neuropil_subtract=False`` to
     force the uncorrected traces even when a neuropil trace is available (the side-by-side comparison).
     """
+    if additive_level is not None:
+        level = np.asarray(additive_level, float)
+        if level.shape != (np.shape(frois)[-1],):
+            raise ValueError('additive_level must hold one value per frame (%d), got shape %s'
+                             % (np.shape(frois)[-1], level.shape))
+        frois = frois - level
+        fneu = None if fneu is None else fneu - level
     if neuropil_subtract and fneu is not None:
         fc = frois - neucoeff * (fneu - np.median(fneu, axis=1, keepdims=True))
     else:
@@ -568,8 +645,14 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
                                  eye_gate_mode='none', eye_gate_kw=None,
                                  neuropil_subtract=True, neucoeff=0.7,
                                  roi_subsample=None, roi_subsample_seed=0, equalize_repeats=False,
-                                 roi_select=None):
+                                 roi_select=None, additive_level='none', additive_level_smooth_sec=0.0):
     """Load a session end-to-end into a response_table xarray Dataset.
+
+    Additive level / display-light subtraction (opt-in). ``additive_level='none'`` (the DEFAULT) changes nothing
+    and loads nothing. ``'light'`` subtracts the stimulus-display light of every frame from F and Fneu before
+    anything else; ``'full'`` subtracts the detector baseline as well, so that zero means no fluorescence
+    (load_additive_level; ``additive_level_smooth_sec`` smooths the level first). Needs the session's flyback-level
+    file and raises when there is none. ``context['additive_level']`` records what was applied.
 
     ROI selection (large sessions). ``roi_subsample=N`` takes a seeded random subset of N ROIs; ``roi_select``
     takes an EXPLICIT index array into the loaded (cellinds-ordered) ROI arrays instead -- e.g. every ROI whose
@@ -613,9 +696,15 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
         s2p['Fneu'] = None if s2p['Fneu'] is None else s2p['Fneu'][sel]
         s2p['ROIs'] = s2p['ROIs'][sel]
         s2p['cellinds'] = s2p['cellinds'][sel]
+    if additive_level not in ADDITIVE_LEVEL_MODES:
+        raise ValueError('additive_level must be one of %s, got %r' % (ADDITIVE_LEVEL_MODES, additive_level))
+    level, level_info = None, {'mode': 'none'}
+    if additive_level != 'none':
+        level, level_info = load_additive_level(session_path, n_frames=s2p['Frois'].shape[1], mode=additive_level,
+                                                smooth_sec=additive_level_smooth_sec, framerate=md['framerate'])
     traces = compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method,
                                           fneu=s2p['Fneu'], neucoeff=neucoeff,
-                                          neuropil_subtract=neuropil_subtract)
+                                          neuropil_subtract=neuropil_subtract, additive_level=level)
     n_frames = s2p['Frois'].shape[1]
 
     stimlog, stim_prov = load_stimlog(session_path, paradigm=paradigm)
@@ -630,7 +719,8 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
     context = {'md': md, 's2p': s2p, 'traces': traces, 'stimlog': stimlog,
                'n_samp_isi': n_samp_isi, 'n_samp_stim': n_samp_stim, 'stim_provenance': stim_prov,
                'neuropil': {'subtracted': bool(neuropil_subtract and s2p['Fneu'] is not None),
-                            'neucoeff': neucoeff}}
+                            'neucoeff': neucoeff},
+               'additive_level': level_info}
     if eye_gate_mode != 'none':
         ds, context['eye_gate'] = _apply_eyepos_gate(
             ds, session_path, stimlog, md['framerate'], eye_gate_mode, eye_gate_kw or {})

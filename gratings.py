@@ -245,14 +245,27 @@ def bayesian_tuning(ds, metric='Fzsc', baseline='isi', models=None, noise='gauss
 
 
 def process_session(session_path, metric='Fzsc', variant=None, baseline_method='medianbw',
-                    compute_dsi=True, **selectivity_options):
+                    compute_dsi=True, additive_level='none', additive_level_smooth_sec=0.0, **selectivity_options):
     """Thin gratings driver: a session path -> per-ROI orientation/direction tuning, via the shared
     loaders + container, filtering to drifting-grating trials. Returns a results dict with the
     response Dataset, the load context, and the tuning arrays. ``selectivity_options`` go to
-    orientation_selectivity (method, baseline, negative, fit, n_boot, alpha)."""
+    orientation_selectivity (method, baseline, negative, fit, n_boot, alpha).
+
+    ``additive_level`` ('none' by default, 'light' or 'full') is the opt-in display-light subtraction
+    (sessionio.load_additive_level). This driver applies no neuropil correction, so the additive level (the display
+    light and the wandering detector baseline) reaches its traces in full: the option matters more here than in the
+    image pipeline."""
     md = sessionio.load_metadata(session_path)
     s2p = sessionio.load_suite2p(session_path, variant=variant)
-    traces = sessionio.compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method)
+    if additive_level not in sessionio.ADDITIVE_LEVEL_MODES:
+        raise ValueError('additive_level must be one of %s, got %r' % (sessionio.ADDITIVE_LEVEL_MODES, additive_level))
+    level, level_info = None, {'mode': 'none'}
+    if additive_level != 'none':
+        level, level_info = sessionio.load_additive_level(
+            session_path, n_frames=s2p['Frois'].shape[1], mode=additive_level,
+            smooth_sec=additive_level_smooth_sec, framerate=md['framerate'])
+    traces = sessionio.compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method,
+                                                    additive_level=level)
 
     stimlog, prov = sessionio.load_stimlog(session_path)
     stimlog = sessionio.correct_acqfr_index(stimlog)
@@ -270,7 +283,8 @@ def process_session(session_path, metric='Fzsc', variant=None, baseline_method='
     return {
         'dataset': ds,
         'context': {'md': md, 's2p': s2p, 'traces': traces, 'stimlog': gratings_log,
-                    'n_samp_isi': n_samp_isi, 'n_samp_stim': n_samp_stim, 'stim_provenance': prov},
+                    'n_samp_isi': n_samp_isi, 'n_samp_stim': n_samp_stim, 'stim_provenance': prov,
+                    'additive_level': level_info},
         'tuning': orientation_selectivity(ds, metric, compute_dsi=compute_dsi, **selectivity_options),
     }
 

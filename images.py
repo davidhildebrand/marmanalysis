@@ -379,16 +379,17 @@ def roi_stats(ds, rois, resolution_umpx, metric='Fzsc', fsi_metric='FdFF'):
 
 
 def process_session(session_path, metrics=('FdFF', 'Fzsc'), responsiveness_metric='Fzsc',
-                    roi_stats_metric='Fzsc', variant=None, baseline_method='medianbw'):
+                    roi_stats_metric='Fzsc', variant=None, baseline_method='medianbw', additive_level='none'):
     """Thin image-paradigm driver: a session path -> the per-ROI image statistics, via the shared
     loaders + container (sessionio.build_session_response_table + the image helpers here).
+    ``additive_level`` ('none' by default, 'light' or 'full') is the opt-in display-light subtraction.
 
     Returns a results dict with the response Dataset, the load context, per-metric face d'/FSI,
     the responsiveness ANOVA p-values, and the per-ROI stats table. Figures are intentionally left
     to plots.py -- call those on the returned arrays.
     """
     ds, ctx = sessionio.build_session_response_table(
-        session_path, variant=variant, baseline_method=baseline_method)
+        session_path, variant=variant, baseline_method=baseline_method, additive_level=additive_level)
     ds = attach_condition_metadata(ds, build_condition_metadata(ctx['stimlog']))
     return {
         'dataset': ds,

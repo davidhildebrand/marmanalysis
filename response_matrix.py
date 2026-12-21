@@ -44,11 +44,13 @@ def calculate_roi_centroids_um(rois, resolution_umpx):
 def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_window', variant=None,
                           denoise=False, psn_mode='conservative', normalize=None, reliability_splits=100,
                           neuropil_subtract=True, neucoeff=0.7, roi_subsample=None, roi_subsample_seed=0,
-                          equalize_repeats=False, roi_select=None):
+                          equalize_repeats=False, roi_select=None, additive_level='none',
+                          additive_level_smooth_sec=0.0):
     """Assemble the (roi x condition) response matrix + positions + condition map for one session.
 
     ``roi_subsample`` / ``roi_select`` are passed through to ``sessionio.build_session_response_table`` (random
-    subset vs explicit index array, e.g. one spatial tile of a large field).
+    subset vs explicit index array, e.g. one spatial tile of a large field). So are ``additive_level`` ('none' by
+    default, 'light' or 'full': the opt-in display-light subtraction) and ``additive_level_smooth_sec``.
 
     Returns a dict for ALL ROIs (no gate applied) so a caller can subset for several gates without
     rebuilding: ``response`` (n_roi, n_cond), ``roi_xy_um`` (n_roi, 2), ``reliability`` (n_roi,),
@@ -59,11 +61,12 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
     -- removes per-cell GAIN while preserving tuning shape. Pair it with a real gate or reliability weighting:
     normalising hands a weak noisy cell the same weight as a strongly driven one.
     """
+    level_kw = dict(additive_level=additive_level, additive_level_smooth_sec=additive_level_smooth_sec)
     ds, ctx = sessionio.build_session_response_table(session_path, variant=variant,
                                                      eye_gate_mode=eye_gate_mode,
                                                      neuropil_subtract=neuropil_subtract, neucoeff=neucoeff,
                                                      roi_subsample=roi_subsample, roi_subsample_seed=roi_subsample_seed,
-                                                     equalize_repeats=equalize_repeats, roi_select=roi_select)
+                                                     equalize_repeats=equalize_repeats, roi_select=roi_select, **level_kw)
     excluded = ds['excluded'].transpose('condition', 'repeat').values
 
     if denoise:
@@ -73,7 +76,8 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
                                                             eye_gate_mode='none',
                                                             neuropil_subtract=neuropil_subtract, neucoeff=neucoeff,
                                                             roi_subsample=roi_subsample, roi_subsample_seed=roi_subsample_seed,
-                                                            equalize_repeats=equalize_repeats, roi_select=roi_select)
+                                                            equalize_repeats=equalize_repeats, roi_select=roi_select,
+                                                            **level_kw)
         ds_den, _ = denoising.denoise_psn(ds_full, metric=metric, mode=psn_mode, diagnostic=False)
         trials = rt.trial_response(ds_den, metric).transpose('roi', 'condition', 'repeat').values.copy()
         trials[:, excluded] = np.nan
@@ -103,6 +107,7 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
         'condition_ids': ds['condition'].values,
         'metric': metric, 'eye_gate_mode': eye_gate_mode, 'denoise': bool(denoise),
         'neuropil_subtract': ctx['neuropil']['subtracted'], 'neucoeff': ctx['neuropil']['neucoeff'],
+        'additive_level': ctx['additive_level']['mode'],
         'normalize': normalize, 'n_trials_excluded': int(excluded.sum()),
         'framerate': ctx['md']['framerate'], 'session': os.path.basename(session_path.rstrip('/')),
         'session_path': session_path,
