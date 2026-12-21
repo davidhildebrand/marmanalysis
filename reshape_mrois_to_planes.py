@@ -54,6 +54,11 @@ parser.add_argument('--min_agreement', type=float, default=0.7,
                          'mode complains. [optional, default: 0.7]')
 parser.add_argument('--on_disagreement', default='warn', choices=['warn', 'error', 'ignore'],
                     help='With --undistort: what to do when the two copies disagree. [optional, default: warn]')
+parser.add_argument('--no_flyback_level', action='store_true',
+                    help='Do not write *_flyback_level.npz. By default the additive level of every frame (detector '
+                         'baseline plus stimulus-display light, measured on the beam-blanked flyback rows between the '
+                         'MROIs, which no preprocessed file keeps) is saved beside the output. Nothing is subtracted '
+                         'from the data. [optional]')
 opts = parser.parse_args()
 
 if os.path.isfile(opts.source):
@@ -120,6 +125,26 @@ for i_plane in range(md['n_planes']):
     for i_mroi in range(md['n_mrois']):
         y_start, y_end = md['mrois']['lrsort'][i_mroi]['acqstrip_ys_px']
         planes_mrois[i_plane, i_mroi] = data[:, :, y_start:y_end, i_plane]
+
+flyback_level = None
+if not opts.no_flyback_level:
+    # Keep the additive level of every frame: the mean, histogram peak and median of the beam-blanked flyback rows
+    # between the MROIs. These rows are cut away below and exist in no preprocessed file, so this is the only record of
+    # the detector baseline and of the stimulus-display light. The image data is NOT changed. A failure here must not
+    # cost the run. The file is written further down, once the shift applied to the saved values is known.
+    try:
+        import mroi_geometry
+        flyback_gaps = mroi_geometry.gaps_between([r['acqstrip_ys_px'] for r in md['mrois']['lrsort']])
+        if flyback_gaps:
+            levels = [mroi_geometry.flyback_level_of_frames(np.swapaxes(data[:, :, :, i_plane], 1, 2), flyback_gaps)
+                      for i_plane in range(md['n_planes'])]
+            flyback_level = {k: np.stack([lv[k] for lv in levels], axis=1) for k in ('mean', 'median', 'baseline')}
+            flyback_level.update(gaps=flyback_gaps, source=source_base,
+                                 n_samples=sum(g1 - g0 for g0, g1 in flyback_gaps) * data.shape[1])
+        else:
+            warn('No flyback rows between the MROIs: the additive level was not saved.')
+    except Exception as e:
+        warn('Could not measure the flyback level ({}: {}).'.format(type(e).__name__, e))
 
 # Clear original image data from memory.
 del data
@@ -217,20 +242,35 @@ if np.any(np.isnan(volume)):
     volume = np.nan_to_num(volume, nan=fill_value)
 
 final_dtype = np.uint16
+output_shift = 0.0  # what is added to every saved value below: recorded, because it moves the zero of every F trace
 if np.any(volume < np.iinfo(final_dtype).min):
     warn('Intensity values below the minimum ({} < {}), '.format(np.min(volume), np.iinfo(final_dtype).min) +
          'adjusted by adding absolute value of minimum value to all pixels.')
+    output_shift = float(np.abs(np.min(volume)))
     volume = volume + np.abs(np.min(volume))
 if np.any(volume > np.iinfo(final_dtype).max):
     warn('Intensity values above maximum ({} > {}) clipped.'.format(np.max(volume), np.iinfo(final_dtype).max))
     volume = np.clip(volume, np.iinfo(final_dtype).min, np.iinfo(final_dtype).max)
 if volume.dtype != final_dtype:
+    if np.issubdtype(volume.dtype, np.floating):
+        # --undistort interpolates, so its values are not whole numbers: round them. Casting alone cuts the fraction
+        # off, which lowers every pixel by half a count on average. Whole-number values (the classic path) are unchanged.
+        np.rint(volume, out=volume)
     volume = volume.astype(final_dtype)
 
 volume = np.squeeze(np.swapaxes(volume, 1, 2))
 
 md_str = json.dumps(md, default=json_serializer)
 sp = source_path + os.path.sep
+
+if flyback_level is not None:
+    # The level is in raw counts. The saved movie sits ``output_shift`` above the raw recording, so that constant is
+    # recorded against the movie's file names (sessionio.load_additive_level looks it up by the name suite2p read).
+    try:
+        flyback_level['shifts'] = {source_name + '_preprocd_' + preproc_tag + ext: output_shift for ext in ('.h5', '.tif')}
+        mroi_geometry.save_flyback_level(sp + source_name + '_flyback_level.npz', flyback_level)
+    except Exception as e:
+        warn('Could not save the flyback level ({}: {}).'.format(type(e).__name__, e))
 
 if p['save']['hdf5']:
     save_path_h5 = sp + source_name + '_preprocd_' + preproc_tag + '.h5'
