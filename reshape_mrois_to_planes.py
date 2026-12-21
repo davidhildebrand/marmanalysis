@@ -264,10 +264,14 @@ md_str = json.dumps(md, default=json_serializer)
 sp = source_path + os.path.sep
 
 if flyback_level is not None:
-    # The level is in raw counts. The saved movie sits ``output_shift`` above the raw recording, so that constant is
-    # recorded against the movie's file names (sessionio.load_additive_level looks it up by the name suite2p read).
+    # The level is in raw counts. The saved movie sits ``output_shift`` above the raw recording and is unsigned, which
+    # suite2p halves on reading. Both facts are recorded against the movie's file names, with the time of writing, so
+    # that the level can be put into the units of an extraction later (sessionio.load_additive_level).
     try:
-        flyback_level['shifts'] = {source_name + '_preprocd_' + preproc_tag + ext: output_shift for ext in ('.h5', '.tif')}
+        from time import time
+        flyback_level['movies'] = {source_name + '_preprocd_' + preproc_tag + ext:
+                                   {'shift': output_shift, 'dtype': np.dtype(final_dtype).name, 'written': time()}
+                                   for ext in ('.h5', '.tif')}
         mroi_geometry.save_flyback_level(sp + source_name + '_flyback_level.npz', flyback_level)
     except Exception as e:
         warn('Could not save the flyback level ({}: {}).'.format(type(e).__name__, e))
