@@ -94,13 +94,14 @@ def main():
 
     # ---- 1) the level itself -----------------------------------------------------------------------------------------
     info = tables['full'][1]['additive_level']
-    full, _ = sessionio.load_additive_level(session, n_frames=n_frames, mode='full', shift=0.0)      # in raw counts
-    light, _ = sessionio.load_additive_level(session, n_frames=n_frames, mode='light')
+    raw_units = dict(scale=1.0, shift=0.0)                                 # section 1 is in raw counts
+    full, _ = sessionio.load_additive_level(session, n_frames=n_frames, mode='full', **raw_units)
+    light, _ = sessionio.load_additive_level(session, n_frames=n_frames, mode='light', **raw_units)
     last = int(ctx['stimlog']['acqfr_stim_i'].max()) + ctx['n_samp_stim'] + ctx['n_samp_isi']
     print('\n=== 1) the additive level (%s) ===' % os.path.basename(info['file']))
     print('stimulus program: frames 0 to %d of %d' % (last, n_frames))
-    print('the extraction read %s, which sits %+.0f counts above the raw recording (added to "full")'
-          % (info['source'], info['shift']))
+    print('units of this extraction: F = %.1f x (raw %+.0f), %s. Section 1 is in raw counts; what is subtracted from F is '
+          'scaled and shifted accordingly.' % (info['scale'], info['shift'], info['calibration']))
     print('%-34s %10s %10s %12s | %-52s' % ('', 'mean', 'SD', 'after the', 'locked to the stimulus? (stimulus minus pre-stimulus)'))
     print('%-34s %10s %10s %12s | %10s %12s %10s %12s' % ('during the program, counts', '', 'per frame', 'program', 'mean',
                                                          'SD of cond', 'chance', 'split-half r'))

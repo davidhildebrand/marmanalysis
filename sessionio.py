@@ -495,29 +495,45 @@ def extraction_source(ops):
     return None
 
 
+def extraction_identity(s2p):
+    """What load_additive_level needs to know about a loaded extraction (load_suite2p): its folder name, the movie
+    it read and when it ran."""
+    return {'variant': os.path.basename(str(s2p['path'])), 'source': extraction_source(s2p['ops']),
+            'extraction_time': s2p['ops'].get('date_proc')}
+
+
 def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0, framerate=None, plane=0,
-                        source=None, shift=None):
-    """The level to subtract from every fluorescence trace of a session, one value per frame, and what it is made of.
+                        variant=None, source=None, extraction_time=None, scale=None, shift=None):
+    """The level to subtract from every fluorescence trace of a session, one value per frame, IN THE UNITS OF THE
+    EXTRACTION, and what it is made of.
 
     ``mode``:
-      'full'   the whole additive level: the mean of the flyback rows of each frame, PLUS the constant by which the
-               preprocessed movie sits above the raw recording. After subtraction zero means no fluorescence.
-               Removes the display light AND the detector baseline with its slow wander. The constant matters:
-               reshape_mrois_to_planes.py has saved unsigned values since 2024-08 and adds the absolute value of the
-               recording's minimum to every pixel when any value is negative (about 100 counts). It is looked up in
-               the level file under ``source``, the file name of the movie the traces were extracted from
-               (extraction_source), or given directly as ``shift``. When it is not known this mode REFUSES rather
-               than set a wrong zero.
+      'full'   the whole additive level: the mean of the flyback rows of each frame. After subtraction zero means no
+               fluorescence. Removes the display light AND the detector baseline with its slow wander.
       'light'  only what the stimulus display adds: the level minus the detector baseline of the same frame (the
                histogram peak of the flyback samples, which photons do not move). Traces keep the baseline they have
                always had, wander included, so a with-and-without comparison isolates the effect of the light.
+
+    Units. The level is measured on the RAW recording, but F is not always in raw counts: reshape_mrois_to_planes.py
+    has saved unsigned values since 2024-08, adding the absolute value of the recording's minimum to every pixel
+    (``shift``, about 100 counts), and suite2p HALVES unsigned input (``scale`` 0.5). So ``F = scale * (raw + shift)``
+    and what is subtracted is ``scale * (level + shift)`` for 'full' and ``scale * light`` for 'light'. The two numbers
+    are resolved, first hit wins, from
+      1. ``scale`` and ``shift`` given here
+      2. the level file's record for the extraction ``variant`` (its suite2p folder name), measured from the
+         extraction's own mean image (mroi_geometry.extraction_calibrations)
+      3. the level file's record for the movie ``source`` (extraction_source), provided that movie was not written
+         AFTER the extraction ran (``extraction_time``): a movie can be replaced under the same name
+    and when none applies this REFUSES rather than subtract in the wrong units.
+
     ``smooth_sec`` > 0 replaces the per-frame level by its running median over that many seconds (needs
     ``framerate``): less measurement noise added to the traces, steps such as the display switching off are kept,
     changes faster than the window are not followed.
 
-    Returns (level, info): ``level`` float (n_frames,), ``info`` a dict with the file, the mode, and the mean
-    level, baseline and light over the recording. Raises FileNotFoundError when the session has no flyback-level
-    file and ValueError when its length is not ``n_frames``: the level is never guessed or cropped."""
+    Returns (level, info): ``level`` float (n_frames,), ``info`` a dict with the file, the mode, the scale and shift
+    used and where they came from, and the mean level, baseline and light over the recording IN RAW COUNTS. Raises
+    FileNotFoundError when the session has no flyback-level file and ValueError when its length is not ``n_frames``:
+    the level is never guessed or cropped."""
     if mode not in ADDITIVE_LEVEL_MODES or mode == 'none':
         raise ValueError("mode must be 'light' or 'full', got %r" % (mode,))
     path = flyback_level_file(session_path)
@@ -529,25 +545,36 @@ def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0
         if 'baseline' not in z.files:
             raise ValueError('%s has no per-frame baseline: measure the flyback level again.' % os.path.basename(path))
         mean, baseline = np.asarray(z['mean'], float), np.asarray(z['baseline'], float)
-        shifts = (dict(zip([str(s) for s in z['shift_files']], [float(v) for v in z['shift_values']]))
-                  if 'shift_files' in z.files else {})
+        movies = ({str(name): (float(z['movie_shift'][i]), str(z['movie_dtype'][i]), float(z['movie_written'][i]))
+                   for i, name in enumerate(z['movie_files'])} if 'movie_files' in z.files else {})
+        extractions = ({str(name): (float(z['extraction_scale'][i]), float(z['extraction_shift'][i]))
+                        for i, name in enumerate(z['extraction_names'])} if 'extraction_names' in z.files else {})
     if mean.ndim == 2:
         mean, baseline = mean[:, plane], baseline[:, plane]
     if n_frames is not None and mean.size != n_frames:
         raise ValueError('%s holds %d frames but the traces have %d: the level cannot be matched frame by frame.'
                          % (os.path.basename(path), mean.size, n_frames))
-    if shift is None and source is not None:
-        shift = shifts.get(os.path.basename(str(source)))
-    if mode == 'full':
-        if shift is None or not np.isfinite(shift):
-            raise ValueError(
-                "additive_level='full' needs the constant by which the preprocessed movie%s sits above the raw "
-                "recording, and %s does not hold it (known: %s). Measure it with `python mroi_geometry.py --session "
-                "<session> --flyback-level` while that movie is in the session folder, pass shift=, or use 'light'."
-                % (' %s' % source if source else '', os.path.basename(path), ', '.join(shifts) or 'none'))
-        level = mean + float(shift)
-    else:
-        level = mean - baseline
+
+    origin = 'given'
+    if scale is None or shift is None:
+        found = None
+        if variant is not None and os.path.basename(str(variant)) in extractions:
+            found, origin = extractions[os.path.basename(str(variant))], 'measured from the extraction'
+        elif source is not None and os.path.basename(str(source)) in movies:
+            m_shift, m_dtype, m_written = movies[os.path.basename(str(source))]
+            when = extraction_time.timestamp() if hasattr(extraction_time, 'timestamp') else extraction_time
+            if np.isfinite(m_shift) and not (when is not None and np.isfinite(m_written) and m_written > when):
+                found, origin = (0.5 if m_dtype == 'uint16' else 1.0, m_shift), 'record of the movie it read'
+        if found is not None:
+            scale = found[0] if scale is None else scale
+            shift = found[1] if shift is None else shift
+    if scale is None or shift is None or not (np.isfinite(scale) and np.isfinite(shift)):
+        raise ValueError(
+            'Cannot put the additive level into the units of this extraction (%s, read %s): its scale and shift against '
+            'the raw recording are not known. %s knows extractions [%s] and movies [%s]. Run `python mroi_geometry.py '
+            '--session <session> --flyback-level` with the raw recording in the session folder, or pass scale= and shift=.'
+            % (variant, source, os.path.basename(path), ', '.join(extractions) or 'none', ', '.join(movies) or 'none'))
+    level = scale * (mean + shift) if mode == 'full' else scale * (mean - baseline)
     if smooth_sec and smooth_sec > 0:
         if not framerate:
             raise ValueError('smooth_sec needs the framerate')
@@ -557,8 +584,9 @@ def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0
     info = {'file': path, 'mode': mode, 'smooth_sec': float(smooth_sec or 0.0),
             'mean_level': float(mean.mean()), 'mean_baseline': float(baseline.mean()),
             'mean_light': float((mean - baseline).mean()), 'mean_subtracted': float(level.mean()),
-            'source': None if source is None else os.path.basename(str(source)),
-            'shift': None if shift is None or not np.isfinite(shift) else float(shift)}
+            'scale': float(scale), 'shift': float(shift), 'calibration': origin,
+            'variant': None if variant is None else os.path.basename(str(variant)),
+            'source': None if source is None else os.path.basename(str(source))}
     return level, info
 
 
@@ -735,7 +763,7 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
     if additive_level != 'none':
         level, level_info = load_additive_level(session_path, n_frames=s2p['Frois'].shape[1], mode=additive_level,
                                                 smooth_sec=additive_level_smooth_sec, framerate=md['framerate'],
-                                                source=extraction_source(s2p['ops']))
+                                                **extraction_identity(s2p))
     traces = compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method,
                                           fneu=s2p['Fneu'], neucoeff=neucoeff,
                                           neuropil_subtract=neuropil_subtract, additive_level=level)

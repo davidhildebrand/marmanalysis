@@ -465,19 +465,27 @@ def measure_flyback_level(session, chunk=500, progress=None):
                 progress(min(f0 + chunk, total), total)
     width = int(scan_settings(session)['strip_px'][0])
     level = {k: np.concatenate([p[k] for p in parts])[:, None] for k in ('mean', 'median', 'baseline')}
+    movies = preprocessing_shifts(session)
     level.update(gaps=np.asarray(gaps, int), n_samples=int(sum(g1 - g0 for g0, g1 in gaps) * width),
-                 source=os.path.basename(raw), shifts=preprocessing_shifts(session))
+                 source=os.path.basename(raw), movies=movies, extractions=extraction_calibrations(session, movies))
     return level
 
 
+def movie_scale(dtype):
+    """What suite2p multiplies a preprocessed movie by when it reads it: unsigned 16-bit input is HALVED to fit its
+    signed binary (suite2p/io/h5.py ``im = im / 2``, suite2p/io/tiff.py ``im // 2``), signed input is taken as it is."""
+    return 0.5 if str(dtype) == 'uint16' else 1.0
+
+
 def preprocessing_shifts(session, n_frames=3):
-    """How much each PREPROCESSED movie in the session folder sits above the raw recording: {file name: counts}.
+    """How each PREPROCESSED movie in the session folder relates to the raw recording:
+    {file name: {'shift': counts added to every pixel, 'dtype': its data type, 'written': its modification time}}.
 
     reshape_mrois_to_planes.py saves unsigned values since 2024-08, so when a recording holds any negative value it
-    adds the absolute value of the recording's minimum to EVERY pixel. That constant is in every F and Fneu value that
-    suite2p then extracts, and the flyback level, which is measured on the raw file, does not know about it. Movies
-    saved before the change are signed and unshifted (0). Each ``*_preprocd_olap<N>px.h5`` is compared with a
-    cut-and-butt of the first raw frames: one value everywhere is the shift, anything else is recorded as NaN
+    adds the absolute value of the recording's minimum to EVERY pixel, and suite2p then halves the unsigned movie
+    (movie_scale). So F from such a movie is ``0.5 * (raw + shift)``, while the flyback level is measured in raw
+    counts. Movies saved before the change are signed and unshifted. Each ``*_preprocd_olap<N>px.h5`` is compared with
+    a cut-and-butt of the first raw frames: one value everywhere is the shift, anything else is recorded as NaN
     (unknown). Undistorted movies cannot be compared this way and are left out."""
     import h5py
     from ScanImageTiffReader import ScanImageTiffReader
@@ -487,35 +495,133 @@ def preprocessing_shifts(session, n_frames=3):
     out = {}
     for path in sorted(glob.glob(os.path.join(session, '*_preprocd_olap*px.h5'))):
         m = re.search(r'_preprocd_olap(\d+)px\.h5$', path)
+        entry = {'shift': float('nan'), 'dtype': '', 'written': float(os.path.getmtime(path))}
         try:
             with h5py.File(path, 'r') as f:
+                entry['dtype'] = str(f['data'].dtype)
                 pre = np.asarray(f['data'][:n_frames]).astype(np.int64)
             plane = np.stack([cut_and_butt([fr[y0:y1] for y0, y1 in rows], int(m.group(1))) for fr in raw])
             diff = np.unique(pre - plane) if pre.shape == plane.shape else np.array([])
-            out[os.path.basename(path)] = float(diff[0]) if diff.size == 1 else float('nan')
+            if diff.size == 1:
+                entry['shift'] = float(diff[0])
         except (OSError, KeyError, ValueError) as e:
             warn('could not compare %s with the raw recording (%s: %s)' % (os.path.basename(path), type(e).__name__, e))
-            out[os.path.basename(path)] = float('nan')
+        out[os.path.basename(path)] = entry
+    return out
+
+
+def scale_and_shift(raw_mean, image, min_r=0.9):
+    """``image = scale * (raw_mean + shift)`` for two pictures of the same plane: (scale, shift, r). The scale is
+    snapped to the two values that can occur, 1 (signed movie) or 0.5 (unsigned movie, halved by suite2p), and the
+    shift follows from the mean difference at that scale. (None, nan, r) when the slope is neither or the pictures
+    do not agree (r below ``min_r``): unknown, not guessed."""
+    a, b = np.asarray(raw_mean, float).ravel(), np.asarray(image, float).ravel()
+    r = float(np.corrcoef(a, b)[0, 1])
+    slope = np.polyfit(a, b, 1)[0]
+    scale = 1.0 if abs(slope - 1.0) < 0.05 else 0.5 if abs(slope - 0.5) < 0.05 else None
+    if scale is None or not r >= min_r:
+        return None, float('nan'), r
+    # The mean difference at the snapped scale, NOT the fitted intercept: one picture is always a little more blurred
+    # than the other (suite2p interpolates when it registers), which tilts the slope and moves the intercept by about
+    # 3 counts, while blur leaves the mean alone (checked on two sessions with a known shift of 0: -0.07 against +3).
+    return scale, float(np.mean(b - scale * a)) / scale, r
+
+
+def extraction_calibrations(session, movies=None, n_frames=1000):
+    """How the values of each suite2p EXTRACTION in the session folder relate to raw counts:
+    {extraction folder: {'scale': 1.0 or 0.5, 'shift': raw counts, 'exact': bool, 'r': fit quality}}, meaning
+    ``F = scale * (raw + shift)``.
+
+    Measured from what the extraction itself kept, its mean image, against the mean of ``n_frames`` raw frames spread
+    over the recording, cut and butted at the same overlap and moved by the extraction's own rigid offsets (without
+    that a session that moves by tens of pixels gives a blurred, displaced raw mean that cannot be compared). That is
+    independent of file names, which matters because a preprocessed movie can be written again under the same name
+    after an extraction read the earlier version (Louwho20240616d172850tUTC: the June 2024 extraction read a signed,
+    unshifted ``olap02px.h5``; the October one read the unsigned, +80 version that replaced it). The scale is snapped
+    to 1 or 0.5 (scale_and_shift). The shift is good to about 2 counts, so when the movie the extraction names
+    (``movies``, from preprocessing_shifts) has the same scale and a shift within 5 counts, that movie's exact shift is
+    used; otherwise the measured shift is rounded to a whole count and marked not exact. Extractions whose plane is
+    not a cut-and-butt of the strips, or whose mean image does not match, are left out: unknown, not guessed."""
+    from ScanImageTiffReader import ScanImageTiffReader
+    s = scan_settings(session)
+    rows, n, w = s['rows'], int(s['n_strips']), int(s['strip_px'][0])
+    todo = {}
+    for ops_file in sorted(glob.glob(os.path.join(session, 'suite2p*', 'plane0', 'ops.npy'))):
+        variant = os.path.basename(os.path.dirname(os.path.dirname(ops_file)))
+        try:
+            ops = np.load(ops_file, allow_pickle=True).item()
+            img = np.asarray(ops['meanImg'], float)
+        except (OSError, KeyError, ValueError) as e:
+            warn('could not read %s (%s: %s)' % (variant, type(e).__name__, e))
+            continue
+        olap = (n * w - img.shape[1]) / (n - 1) if n > 1 else 0
+        if olap < 0 or olap != int(olap) or img.shape[0] != rows[0][1] - rows[0][0]:
+            continue
+        todo[variant] = {'ops': ops, 'img': img, 'olap': int(olap), 'sum': np.zeros(img.shape)}
+    if not todo:
+        return {}
+    with ScanImageTiffReader(raw_file(session)) as reader:
+        total = reader.shape()[0]
+        pick = np.unique(np.linspace(0, total - 1, min(n_frames, total)).astype(int))
+        for i in pick:
+            frame = reader.data(beg=int(i), end=int(i) + 1)[0]
+            strips = [frame[y0:y1] for y0, y1 in rows]
+            for t in todo.values():
+                # registered frame = raw frame moved by (-yoff, -xoff): the same convention the ROI masks follow
+                yoff, xoff = t['ops'].get('yoff', ()), t['ops'].get('xoff', ())
+                plane = cut_and_butt(strips, t['olap']).astype(float)
+                t['sum'] += (np.roll(plane, (-int(yoff[i]), -int(xoff[i])), axis=(0, 1))
+                             if len(yoff) == total and len(xoff) == total else plane)
+    out = {}
+    for variant, t in todo.items():
+        ops, img = t['ops'], t['img']
+        (y0, y1), (x0, x1) = ops.get('yrange', (0, img.shape[0])), ops.get('xrange', (0, img.shape[1]))
+        scale, shift, r = scale_and_shift(t['sum'][y0:y1, x0:x1] / len(pick), img[y0:y1, x0:x1])
+        if scale is None:
+            continue
+        exact = False
+        for key in ('h5py', 'tiff_list', 'filelist'):                      # the movie this extraction names, if recorded
+            value = ops.get(key)
+            value = value[0] if isinstance(value, (list, tuple, np.ndarray)) and len(value) else value
+            entry = (movies or {}).get(os.path.basename(str(value))) if isinstance(value, str) or value is not None else None
+            if entry and np.isfinite(entry['shift']) and movie_scale(entry['dtype']) == scale and abs(entry['shift'] - shift) < 5.0:
+                shift, exact = float(entry['shift']), True
+                break
+        out[variant] = {'scale': scale, 'shift': shift if exact else float(np.rint(shift)), 'exact': exact, 'r': r}
     return out
 
 
 def save_flyback_level(path, level):
     """Write a flyback-level file (see sessionio.load_additive_level): ``mean``, ``baseline`` and ``median``
-    (n_frames, n_planes) float32, ``gaps``, ``n_samples``, ``source``, and the shift of each preprocessed movie
-    against the raw recording (``shift_files``, ``shift_values``; see preprocessing_shifts). Shifts already recorded
-    in an existing file at ``path`` are kept unless ``level['shifts']`` names the same movie again."""
+    (n_frames, n_planes) float32, ``gaps``, ``n_samples``, ``source``; per preprocessed movie its shift, data type and
+    write time (``movie_*``, from ``level['movies']``, see preprocessing_shifts); per extraction its scale and shift
+    (``extraction_*``, from ``level['extractions']``, see extraction_calibrations). Entries already recorded in an
+    existing file at ``path`` are kept unless the same movie or extraction is named again."""
     arrays = {k: np.asarray(level[k], np.float32) for k in ('mean', 'median', 'baseline')}
     arrays = {k: (v[:, None] if v.ndim == 1 else v) for k, v in arrays.items()}
-    shifts = {}
+    movies, extractions = {}, {}
     if os.path.isfile(path):
         with np.load(path, allow_pickle=False) as old:
-            if 'shift_files' in old.files:
-                shifts.update(zip([str(s) for s in old['shift_files']], [float(v) for v in old['shift_values']]))
-    shifts.update({str(k): float(v) for k, v in (level.get('shifts') or {}).items()})
+            if 'movie_files' in old.files:
+                for i, name in enumerate(old['movie_files']):
+                    movies[str(name)] = {'shift': float(old['movie_shift'][i]), 'dtype': str(old['movie_dtype'][i]),
+                                         'written': float(old['movie_written'][i])}
+            if 'extraction_names' in old.files:
+                for i, name in enumerate(old['extraction_names']):
+                    extractions[str(name)] = {'scale': float(old['extraction_scale'][i]), 'shift': float(old['extraction_shift'][i]),
+                                              'exact': bool(old['extraction_exact'][i])}
+    movies.update(level.get('movies') or {})
+    extractions.update(level.get('extractions') or {})
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    np.savez(path, gaps=np.asarray(level['gaps'], int), n_samples=int(level['n_samples']),
-             source=str(level.get('source', '')), shift_files=np.array(list(shifts), dtype=str),
-             shift_values=np.array(list(shifts.values()), dtype=float), **arrays)
+    np.savez(path, gaps=np.asarray(level['gaps'], int), n_samples=int(level['n_samples']), source=str(level.get('source', '')),
+             movie_files=np.array(list(movies), dtype=str),
+             movie_shift=np.array([m['shift'] for m in movies.values()], dtype=float),
+             movie_dtype=np.array([m['dtype'] for m in movies.values()], dtype=str),
+             movie_written=np.array([m['written'] for m in movies.values()], dtype=float),
+             extraction_names=np.array(list(extractions), dtype=str),
+             extraction_scale=np.array([e['scale'] for e in extractions.values()], dtype=float),
+             extraction_shift=np.array([e['shift'] for e in extractions.values()], dtype=float),
+             extraction_exact=np.array([e['exact'] for e in extractions.values()], dtype=bool), **arrays)
     return path
 
 
@@ -1258,11 +1364,14 @@ def main():
               % (base.mean(), base.std(), base.min(), base.max()))
         print('   display light (level - baseline):    mean %6.1f counts, SD %.2f | in ten equal parts of the recording: %s'
               % ((mean - base).mean(), (mean - base).std(), ' '.join('%.1f' % v.mean() for v in np.array_split(mean - base, 10))))
-        for name, value in level['shifts'].items():
-            print('   preprocessed movie %s sits %s the raw recording'
-                  % (name.split('_preprocd_')[-1], 'an UNKNOWN amount above' if np.isnan(value) else '%+.0f counts above' % value))
-        if not level['shifts']:
-            print('   no preprocessed movie in the session folder: its shift against the raw recording is unknown')
+        for name, m in level['movies'].items():
+            print('   preprocessed movie %s (%s, written %s) sits %s the raw recording'
+                  % (name.split('_preprocd_')[-1], m['dtype'], datetime.fromtimestamp(m['written']).strftime('%Y-%m-%d'),
+                     'an UNKNOWN amount above' if np.isnan(m['shift']) else '%+.0f counts above' % m['shift']))
+        for name, e in level['extractions'].items():
+            print('   extraction %s: F = %.1f x (raw %+.0f)%s' % (name, e['scale'], e['shift'], '' if e['exact'] else ', shift fitted to a whole count'))
+        if not level['extractions']:
+            print('   no extraction could be related to the raw recording')
         print('saved %s' % out)
     elif a.ramp_checks:
         print_ramp_checks(ramp_checks(session))

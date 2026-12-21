@@ -61,12 +61,15 @@ def test_a_wandering_baseline_is_followed_frame_by_frame_and_kept_apart_from_the
     assert abs(np.corrcoef(light, wander)[0, 1]) < 0.4                  # the light does not
 
 
-def session_with_level(tmp_path, mean, baseline, shifts=None):
+SIGNED = {'suite2p_old': {'scale': 1.0, 'shift': 0.0, 'exact': True}}      # an extraction from a signed, unshifted movie
+
+
+def session_with_level(tmp_path, mean, baseline, movies=None, extractions=SIGNED):
     session = tmp_path / 'Animal' / '20200101d' / '120000tUTC_SP_test'
     session.mkdir(parents=True, exist_ok=True)
     mg.save_flyback_level(str(session / 'acq_00001_flyback_level.npz'),
                           {'mean': mean, 'median': baseline + 4.0, 'baseline': baseline, 'gaps': [(44, 56)], 'n_samples': 768,
-                           'shifts': {'old_signed.h5': 0.0} if shifts is None else shifts})
+                           'movies': movies or {}, 'extractions': extractions or {}})
     return str(session)
 
 
@@ -77,59 +80,96 @@ def test_load_additive_level_modes_smoothing_and_refusals(tmp_path):
     light = np.where(np.arange(n) < 300, 30.0, 0.0)                       # the display switches off at frame 300
     mean = baseline + light + rng.normal(0, 1.5, n)
     session = session_with_level(tmp_path, mean, baseline)
+    old = dict(variant='suite2p_old')
 
-    full, info = sessionio.load_additive_level(session, n_frames=n, mode='full', source='old_signed.h5')
-    assert np.allclose(full, mean, atol=1e-4) and info['mode'] == 'full' and info['shift'] == 0.0
+    full, info = sessionio.load_additive_level(session, n_frames=n, mode='full', **old)
+    assert np.allclose(full, mean, atol=1e-4) and info['mode'] == 'full' and (info['scale'], info['shift']) == (1.0, 0.0)
     assert abs(info['mean_light'] - light.mean()) < 0.5 and abs(info['mean_baseline'] - baseline.mean()) < 1e-3
-    only_light, _ = sessionio.load_additive_level(session, n_frames=n, mode='light')
+    only_light, _ = sessionio.load_additive_level(session, n_frames=n, mode='light', **old)
     assert np.allclose(only_light, mean - baseline, atol=1e-4)           # the baseline wander stays out of it
 
-    smooth, _ = sessionio.load_additive_level(session, n_frames=n, mode='light', smooth_sec=5.0, framerate=6.0)
+    smooth, _ = sessionio.load_additive_level(session, n_frames=n, mode='light', smooth_sec=5.0, framerate=6.0, **old)
     assert np.std(smooth[50:250] - 30.0) < 0.5 * np.std(only_light[50:250] - 30.0)          # less noise
     assert abs(smooth[280] - 30.0) < 1.5 and abs(smooth[320]) < 1.5                         # the step survives
 
     with pytest.raises(ValueError):
-        sessionio.load_additive_level(session, n_frames=n + 1)           # never cropped to fit
+        sessionio.load_additive_level(session, n_frames=n + 1, **old)    # never cropped to fit
     with pytest.raises(ValueError):
-        sessionio.load_additive_level(session, mode='none')
+        sessionio.load_additive_level(session, mode='none', **old)
     with pytest.raises(ValueError):
-        sessionio.load_additive_level(session, smooth_sec=5.0)           # smoothing needs the framerate
+        sessionio.load_additive_level(session, smooth_sec=5.0, **old)    # smoothing needs the framerate
     empty = tmp_path / 'Animal' / '20200102d' / '120000tUTC_SP_none'
     empty.mkdir(parents=True)
     with pytest.raises(FileNotFoundError):
         sessionio.load_additive_level(str(empty))
 
 
-def test_full_mode_adds_the_shift_of_the_preprocessed_movie_and_refuses_when_it_is_unknown(tmp_path):
-    """The reshape step adds a constant to every saved value when a recording holds negative values. 'full' must
-    subtract it together with the level, per movie, and must not guess: an unknown shift is an error. 'light' is a
-    difference of two raw quantities and needs no shift."""
+def test_the_level_is_put_into_the_units_of_the_extraction_and_refused_when_they_are_unknown(tmp_path):
+    """F = scale * (raw + shift). The reshape step adds a constant to every saved value when a recording holds
+    negative values, and suite2p halves the unsigned movie it then reads. Both must be undone per EXTRACTION, because
+    a movie can be replaced under the same name after an extraction read the earlier version. Nothing is guessed."""
     n = 50
-    baseline, mean = np.full(n, BASELINE), np.full(n, BASELINE + 30.0)
-    shifts = {'acq_preprocd_olap12px.h5': 0.0, 'acq_preprocd_olap02px.h5': 109.0, 'acq_preprocd_bad.h5': float('nan')}
-    session = session_with_level(tmp_path, mean, baseline, shifts)
+    baseline, mean = np.full(n, BASELINE), np.full(n, BASELINE + 30.0)   # level 0, light 30, in raw counts
+    movies = {'acq_preprocd_olap02px.h5': {'shift': 80.0, 'dtype': 'uint16', 'written': 200.0},
+              'acq_preprocd_olap12px.h5': {'shift': 0.0, 'dtype': 'int16', 'written': 100.0},
+              'acq_preprocd_bad.h5': {'shift': float('nan'), 'dtype': 'uint16', 'written': 100.0}}
+    extractions = {'suite2p_june': {'scale': 1.0, 'shift': 0.0, 'exact': False},
+                   'suite2p_october': {'scale': 0.5, 'shift': 80.0, 'exact': True}}
+    session = session_with_level(tmp_path, mean, baseline, movies, extractions)
+    load = sessionio.load_additive_level
 
-    unshifted, _ = sessionio.load_additive_level(session, mode='full', source='acq_preprocd_olap12px.h5')
-    shifted, info = sessionio.load_additive_level(session, mode='full', source='/any/folder/acq_preprocd_olap02px.h5')
-    assert np.allclose(unshifted, 0.0) and np.allclose(shifted, 109.0) and info['shift'] == 109.0
-    given, _ = sessionio.load_additive_level(session, mode='full', shift=42.0)
-    assert np.allclose(given, 42.0)
-    for unknown in (dict(), dict(source='never_measured.h5'), dict(source='acq_preprocd_bad.h5')):
-        with pytest.raises(ValueError, match='sits above the raw'):
-            sessionio.load_additive_level(session, mode='full', **unknown)
-    light, _ = sessionio.load_additive_level(session, mode='light', source='never_measured.h5')
-    assert np.allclose(light, 30.0)
+    # 1. the extraction's own record wins, whatever movie name it carries
+    for mode, june, october in (('full', 0.0, 40.0), ('light', 30.0, 15.0)):
+        a, _ = load(session, mode=mode, variant='suite2p_june', source='acq_preprocd_olap02px.h5')
+        b, info = load(session, mode=mode, variant='/some/where/suite2p_october', source='acq_preprocd_olap02px.h5')
+        assert np.allclose(a, june) and np.allclose(b, october)
+    assert (info['scale'], info['shift'], info['calibration']) == (0.5, 80.0, 'measured from the extraction')
 
-    # writing the file again for another movie keeps the shifts already recorded
+    # 2. otherwise the movie's record, but only for an extraction that ran after that movie was written
+    later, info = load(session, mode='full', variant='suite2p_new', source='acq_preprocd_olap02px.h5', extraction_time=300.0)
+    assert np.allclose(later, 40.0) and info['calibration'] == 'record of the movie it read'
+    signed, _ = load(session, mode='full', source='/data/acq_preprocd_olap12px.h5')
+    assert np.allclose(signed, 0.0)
+    for unknown in (dict(variant='suite2p_new', source='acq_preprocd_olap02px.h5', extraction_time=150.0),   # movie is newer
+                    dict(variant='suite2p_new', source='acq_preprocd_bad.h5'), dict(source='never_measured.h5'), dict()):
+        for mode in ('full', 'light'):
+            with pytest.raises(ValueError, match='scale and shift'):
+                load(session, mode=mode, **unknown)
+
+    # 3. given directly
+    given, _ = load(session, mode='full', scale=0.5, shift=20.0)
+    assert np.allclose(given, 10.0)
+
+    # writing the file again for another movie keeps what was recorded
     mg.save_flyback_level(os.path.join(session, 'acq_00001_flyback_level.npz'),
                           {'mean': mean, 'median': baseline, 'baseline': baseline, 'gaps': [(44, 56)], 'n_samples': 768,
-                           'shifts': {'acq_preprocd_undist_crossfade.h5': 72.0}})
-    again, _ = sessionio.load_additive_level(session, mode='full', source='acq_preprocd_olap02px.h5')
-    new, _ = sessionio.load_additive_level(session, mode='full', source='acq_preprocd_undist_crossfade.h5')
-    assert np.allclose(again, 109.0) and np.allclose(new, 72.0)
+                           'movies': {'acq_preprocd_undist_crossfade.h5': {'shift': 72.0, 'dtype': 'uint16', 'written': 400.0}}})
+    again, _ = load(session, mode='full', variant='suite2p_october')
+    new, _ = load(session, mode='full', source='acq_preprocd_undist_crossfade.h5')
+    assert np.allclose(again, 40.0) and np.allclose(new, 36.0)
+
+
+def test_extraction_identity_and_movie_scale():
     assert sessionio.extraction_source({'h5py': ['/data/x/acq_preprocd_olap02px.h5']}) == 'acq_preprocd_olap02px.h5'
     assert sessionio.extraction_source({'h5py': [], 'tiff_list': ['a.tif']}) == 'a.tif'
     assert sessionio.extraction_source({}) is None
+    ident = sessionio.extraction_identity({'path': '/s/suite2p_cellpose3_d6px', 'ops': {'h5py': '/d/m.h5', 'date_proc': 5.0}})
+    assert ident == {'variant': 'suite2p_cellpose3_d6px', 'source': 'm.h5', 'extraction_time': 5.0}
+    assert mg.movie_scale('uint16') == 0.5 and mg.movie_scale('int16') == 1.0 and mg.movie_scale(np.dtype('int16')) == 1.0
+
+
+def test_scale_and_shift_are_read_off_a_mean_image():
+    """An extraction's mean image against the raw mean image gives its units: slope 1 or 0.5, shift to a count or so.
+    A slope that is neither, or pictures that do not agree, give None."""
+    rng = np.random.default_rng(4)
+    raw = 300.0 + 400.0 * rng.random((120, 90))
+    blur = lambda x: x + rng.normal(0, 8.0, x.shape)                       # registration and frame sampling differ
+    scale, shift, r = mg.scale_and_shift(raw, blur(0.5 * (raw + 80.0)))
+    assert scale == 0.5 and abs(shift - 80.0) < 1.5 and r > 0.95
+    scale, shift, _ = mg.scale_and_shift(raw, blur(raw))
+    assert scale == 1.0 and abs(shift) < 1.5
+    assert mg.scale_and_shift(raw, blur(0.7 * raw))[0] is None
+    assert mg.scale_and_shift(raw, rng.random(raw.shape))[0] is None
 
 
 def test_subtracting_the_level_removes_a_shared_offset_and_is_off_by_default():
