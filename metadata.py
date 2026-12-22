@@ -121,9 +121,16 @@ def default_metadata() -> dict:
 def get_metadata(filepath):
     md_dict = dict()
 
-    md_dict['acqstrip_w'], md_dict['acqstrip_h'] = imagesize.get(filepath)
+    # md_dict['acqstrip_w'], md_dict['acqstrip_h'] = imagesize.get(filepath)
 
     with (ScanImageTiffReader(filepath) as reader):
+        # Width and height of one raw frame, from the reader that is open anyway: the same two whole numbers that
+        # imagesize.get returned. imagesize 2.0 reads the WHOLE file into memory, twice over, to get them (7 GB and
+        # 8 s for a 3.3 GB recording, so about 40 GB for a full one), which made this call the largest memory need of
+        # the whole reshape step.
+        frame_shape = reader.shape()  # (frames,) rows, columns
+        md_dict['acqstrip_w'], md_dict['acqstrip_h'] = int(frame_shape[-1]), int(frame_shape[-2])
+
         fn = os.path.basename(filepath)
 
         # Attempt to determine acquisition time from filename.
