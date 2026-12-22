@@ -1256,6 +1256,225 @@ def cut_and_butt(mean_strips, overlap_px):
     return np.concatenate(parts, axis=1)
 
 
+# ------------------------------------------------------------- where the columns of an EXISTING plane really sit ----
+# Every extraction made so far ran on a cut-and-butt plane: raw strip columns side by side, evenly spaced in TIME. ROI
+# positions were then taken as column x nominal pixel size, which is wrong by up to 9.4% of the half strip width and
+# periodic with the strip. The functions below give the true x of every plane column, so that positions of EXISTING
+# ROIs can be corrected without touching the movie or the extraction. The slow (y) axis needs nothing.
+FILL_FRACTION_ASSUMED = 0.718       # every recording from 2023-05 to 2024-11 whose metadata holds a value has this one
+
+
+def cut_and_butt_columns(n_strips, n_px, overlap_px):
+    """For every column of a plane made by ``reshape_mrois_to_planes.py --overlap N`` (N raw pixels cut per seam, half
+    from each strip, the rest butted together): the strip it came from and its RAW pixel index within that strip.
+    Returns (strip, raw_px), int arrays of length n_strips * n_px - (n_strips - 1) * N."""
+    overlap_px = int(overlap_px)
+    lo, hi = int(np.ceil(overlap_px / 2)), int(np.floor(overlap_px / 2))
+    strip, raw = [], []
+    for i in range(n_strips):
+        first = 0 if i == 0 else lo
+        last = n_px if (i == n_strips - 1 and i > 0) else n_px - hi
+        raw.append(np.arange(first, last))
+        strip.append(np.full(last - first, i))
+    return np.concatenate(strip), np.concatenate(raw)
+
+
+def plane_columns_um(n_strips, n_px, fill_fraction_temporal, width, overlap_px=0, left_edges=None):
+    """True position along x of every column of a cut-and-butt plane, with the sinusoid undone.
+
+    ``width``: strip width in space. ``left_edges``: where each strip starts (default: edge to edge, the header layout
+    of every session so far). ``fill_fraction_temporal = 0`` means the pixels are evenly spaced in space already.
+    Returns (x, dx): centre and extent in space of each column, in the units of ``width``. The origin is set so that
+    evenly spaced pixels with nothing cut would give exactly ``column * width / n_px``, the nominal position used so
+    far, which makes the two directly comparable."""
+    strip, raw = cut_and_butt_columns(n_strips, n_px, overlap_px)
+    left_edges = np.arange(n_strips) * float(width) if left_edges is None else np.asarray(left_edges, float)
+    if len(left_edges) != n_strips:
+        raise ValueError('%d left edges for %d strips' % (len(left_edges), n_strips))
+    centres = pixel_positions(n_px, fill_fraction_temporal, width)                # strip-centred
+    sizes = pixel_sizes(n_px, fill_fraction_temporal, width)
+    x = left_edges[strip] + 0.5 * width + centres[raw] - 0.5 * width / n_px
+    return x, sizes[raw]
+
+
+def butted_left_edges(n_strips, n_px, fill_fraction_temporal, width, overlap_px):
+    """Left edge of every strip when the columns KEPT by cut-and-butt are contiguous in the tissue: the cut removed
+    exactly what neighbouring strips showed twice. Returns (left_edges, overlap), where overlap is the tissue the cut
+    columns of one seam covered, i.e. how much neighbouring strips overlap under this assumption."""
+    edges = pixel_positions(n_px, fill_fraction_temporal, width, edges=True) + 0.5 * width     # 0 .. width
+    lo, hi = int(np.ceil(overlap_px / 2)), int(np.floor(overlap_px / 2))
+    step = edges[n_px - hi] - edges[lo]                    # last kept edge of one strip to first kept edge of the next
+    return np.arange(n_strips) * step, float(width - step)
+
+
+def plane_geometry(session, ops, overlaps_um=None, md=None, layout=None):
+    """Where the columns of the plane behind one extraction sit in space. ``ops`` is the extraction's suite2p ops.
+
+    An extraction of a cut-and-butt movie gets the sinusoid model: the number of raw pixels cut per seam follows from
+    the plane width (and must agree with the ``olapNNpx`` in the movie's name), the temporal fill fraction and the
+    strip layout come from the session metadata. An extraction of an ``--undistort`` movie already has evenly spaced
+    columns and gets them back unchanged.
+
+    Where the strips sit relative to each other (``layout``):
+      'header'  as the header has them: edge to edge in every session so far. Tissue under the cut columns is missing
+                from the plane, so positions step across each seam by that much.
+      'butted'  the kept columns are contiguous in the tissue: the cut removed exactly what the two strips showed
+                twice. This is what the cut was chosen for in recordings from before 2023-05-05, whose strips overlap
+                although the header says otherwise (metadata.py: ``md['mrois']['overlap']``; 12 px by hand for
+                2022-10-13 to 18, which is 7.0 um of tissue, against 5 to 7 um measured from the seams).
+      None      (default) 'header', unless the metadata says the strips overlap. Then neighbours overlap by the
+                tissue under the number of pixels MEASURED by hand, which is 'butted' when that many were cut; where
+                no number was measured, 'butted' with a warning.
+    ``overlaps_um`` overrides both: how much neighbours overlap (one number for all seams, or one per seam; e.g. a
+    measured seam, see fit_seams).
+
+    Two things older metadata files do not hold are filled in, and the returned dict says from where:
+      fill fraction     metadata, else the raw file's header, else FILL_FRACTION_ASSUMED (with a warning)
+      uniform sampling  metadata, else the raw file's header, else assumed True: no session checked so far differs
+    The sinusoid can be confirmed from the ROIs themselves, with no raw file: see roi_shape_check.
+
+    Returns a dict: ``x_um`` and ``dx_um`` (centre and width of every column), ``nominal_um`` (column * nominal pixel,
+    the positions used so far), ``y_um_per_px``, ``kind`` ('cut_and_butt' or 'undistorted'), and what it was built
+    from. Raises ValueError when the plane cannot be related to the strips."""
+    md = sessionio.load_metadata(session) if md is None else md
+    lx = int(ops['Lx'])
+    res = np.asarray(md['fov']['resolution_umpx'], float).ravel()
+    source = sessionio.extraction_source(ops) or ''
+    out = {'source': source, 'n_columns': lx, 'y_um_per_px': float(res[1]), 'nominal_um_per_px': float(res[0]),
+           'nominal_um': np.arange(lx) * float(res[0])}
+    if '_preprocd_undist_' in source:
+        pixel = float(res[1])
+        stitch = glob.glob(os.path.join(session, os.path.splitext(source)[0] + '_stitch.json'))
+        if stitch:
+            import json
+            with open(stitch[0]) as f:
+                pixel = float(json.load(f)['pixel_um'])
+        out.update(kind='undistorted', x_um=np.arange(lx) * pixel, dx_um=np.full(lx, pixel), pixel_um=pixel)
+        return out
+    n, strip = md.get('n_strips'), md.get('strip')
+    if not n or strip is None or not md.get('mrois'):
+        raise ValueError('%s: the metadata holds no strip layout, so column positions cannot be corrected'
+                         % sessionio.session_slug(session))
+    n = int(n)
+    w, width = int(np.asarray(strip['size_px'])[0]), float(np.asarray(strip['size_um'])[0])
+    cut = n * w - lx
+    if n > 1 and (cut < 0 or cut % (n - 1)):
+        raise ValueError('%s: a plane %d columns wide cannot come from %d strips of %d px by cutting the same number '
+                         'of pixels at every seam' % (sessionio.session_slug(session), lx, n, w))
+    overlap_px = cut // (n - 1) if n > 1 else 0
+    if n == 1 and cut:
+        raise ValueError('%s: the plane is %d columns wide, the one strip has %d' % (sessionio.session_slug(session), lx, w))
+    named = re.search(r'_olap(\d+)px', source)
+    if named and int(named.group(1)) != overlap_px:
+        raise ValueError('%s: the movie %s names %d px per seam, but its width of %d columns means %d'
+                         % (sessionio.session_slug(session), source, int(named.group(1)), lx, overlap_px))
+
+    header = None
+
+    def from_header(name):
+        nonlocal header
+        if header is None:
+            try:
+                header = header_fields(raw_file(session), names=('uniformSampling', 'fillFractionTemporal'))
+            except FileNotFoundError:
+                header = {}
+        return header.get(name)
+
+    f_t, f_source = md.get('fill_fraction_temporal'), 'metadata'
+    if f_t is None:
+        f_t, f_source = from_header('fillFractionTemporal'), 'raw file header'
+    if f_t is None:
+        f_t, f_source = FILL_FRACTION_ASSUMED, 'assumed'
+        warn('%s: no temporal fill fraction in the metadata and no raw file here: using %.3f, the value of every '
+             'recording from 2023-05 to 2024-11 that has one' % (sessionio.session_slug(session), f_t))
+    uniform, u_source = md.get('uniform_sampling'), 'metadata'
+    if uniform is None:
+        uniform, u_source = from_header('uniformSampling'), 'raw file header'
+    if uniform is None:
+        uniform, u_source = True, 'assumed'
+
+    f_model = float(f_t) if uniform else 0.0
+    if layout not in (None, 'header', 'butted'):
+        raise ValueError("layout must be None, 'header' or 'butted', got %r" % (layout,))
+    if overlaps_um is not None:
+        overlaps = np.broadcast_to(np.asarray(overlaps_um, float), (n - 1,))
+        left_edges, layout = np.concatenate([[0.0], np.cumsum(width - overlaps)]), 'given overlaps'
+        out['overlaps_um'] = overlaps.copy()
+    else:
+        butt_px = overlap_px                       # 'butted' on request: the columns that were kept are contiguous
+        if layout is None:
+            layout = 'butted' if md['mrois'].get('overlap') else 'header'
+            measured = md['mrois'].get('overlap_px')
+            if layout == 'butted' and isinstance(measured, (int, np.integer)) and not isinstance(measured, bool):
+                # The overlap measured by hand, in raw pixels per seam. Where the plane was cut by fewer pixels (two
+                # sessions of 2022-10-14: 12 measured, 2 cut) the tissue between the two is in the plane twice, and
+                # its columns get the same position twice, which is right.
+                butt_px = int(measured)
+            elif layout == 'butted':
+                warn('%s: the metadata says the strips overlap but not by how much: the %d px cut per seam are taken '
+                     'to be exactly what the strips showed twice, which may be off by a few um per seam'
+                     % (sessionio.session_slug(session), overlap_px))
+        if layout == 'butted':
+            overlap = butted_left_edges(n, w, f_model, width, butt_px)[1]
+            left_edges = np.arange(n) * (width - overlap)
+            out['overlaps_um'] = np.full(n - 1, overlap)
+            out['butted_px'] = int(butt_px)
+        else:
+            centres = np.array([float(r['center_deg'][0]) for r in md['mrois']['lrsort']]) * float(md['objective_resolution'])
+            left_edges = centres - centres[0]
+    x, dx = plane_columns_um(n, w, f_model, width, overlap_px, left_edges)
+    strip_of, raw_px = cut_and_butt_columns(n, w, overlap_px)
+    out.update(kind='cut_and_butt', x_um=x, dx_um=dx, n_strips=n, n_px=w, width_um=width, overlap_px=int(overlap_px),
+               fill_fraction_temporal=float(f_t), fill_fraction_source=f_source, uniform_sampling=bool(uniform),
+               uniform_sampling_source=u_source, left_edges=left_edges, layout=layout, strip=strip_of, raw_px=raw_px)
+    return out
+
+
+def roi_shape_check(rois, geometry, min_px=6, n_bins=8):
+    """Does the sinusoid show in the ROIs themselves? No raw data needed. A round cell covers more columns where the
+    pixels are small: its width along x relative to its height along y should follow nominal pixel / true pixel, 0.80
+    at a strip centre and about 1.85 at the edges for a fill fraction of 0.718.
+
+    This is a SIGN that the model applies to an extraction, not a measurement of it. Masks are drawn by Cellpose at one
+    diameter and are pulled towards round, and brain motion mixes strip positions in the mean image they were found
+    on, so shapes vary less than the pixel size does: in Cadbury20221016d152643tUTC the slope below is 0.40, while the
+    texture ruler on raw frames gives 0.96 of the model (pixel_size_profile).
+
+    Returns a dict: ``slope`` of log(measured width ratio) on log(prediction) (0 = the shapes do not vary across the
+    strip, 1 = they vary as much as the pixel size) with its correlation ``r``; the same after each ROI's width is
+    measured in true space (``slope_corrected`` = slope - 1); and, in ``n_bins`` bins of distance from the strip
+    centre, the ROI count with the median ratio before and after, and the model's prediction."""
+    if geometry['kind'] != 'cut_and_butt':
+        raise ValueError('the shape check is for extractions of cut-and-butt planes')
+    x_um, y_res = geometry['x_um'], geometry['y_um_per_px']
+    u_col = (2.0 * geometry['raw_px'] + 1 - geometry['n_px']) / geometry['n_px']     # -1 .. 1 across the strip
+    rows = []
+    for r in rois:
+        xp, yp = np.asarray(r['xpix'], int), np.asarray(r['ypix'], int)
+        if len(xp) < min_px or len(np.unique(geometry['strip'][xp])) > 1:       # seam-straddling ROIs: not one shape
+            continue
+        sy = np.std(yp) * y_res
+        sx_nominal, sx_true = np.std(xp) * geometry['nominal_um_per_px'], np.std(x_um[xp])
+        if sy <= 0 or sx_nominal <= 0:
+            continue
+        pred = geometry['nominal_um_per_px'] / np.mean(geometry['dx_um'][xp])
+        rows.append((abs(np.mean(u_col[xp])), sx_nominal / sy, sx_true / sy, pred))
+    if len(rows) < 20:
+        return {'n': len(rows), 'slope': np.nan, 'r': np.nan, 'slope_corrected': np.nan, 'bins': []}
+    u, before, after, pred = np.array(rows).T
+    slope = float(np.polyfit(np.log(pred), np.log(before), 1)[0])
+    slope_c = float(np.polyfit(np.log(pred), np.log(after), 1)[0])
+    edges = np.linspace(0, 1, n_bins + 1)
+    bins = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (u >= lo) & (u < hi)
+        if m.any():
+            bins.append({'u_lo': float(lo), 'u_hi': float(hi), 'n': int(m.sum()), 'ratio': float(np.median(before[m])),
+                         'ratio_corrected': float(np.median(after[m])), 'predicted': float(np.median(pred[m]))})
+    return {'n': len(rows), 'slope': slope, 'r': float(np.corrcoef(np.log(pred), np.log(before))[0, 1]),
+            'slope_corrected': slope_c, 'bins': bins}
+
+
 def stitch_report(session, mode='crossfade', seam='fit', n_frames=300, min_agreement=0.7, on_disagreement='warn',
                   subpixel=True, old_overlap_px=None, out_png=None, ramp='select'):
     """Plan and apply the stitching on the mean of sampled raw frames, print what was found, and save a figure that

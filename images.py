@@ -339,14 +339,16 @@ def responsive_anova(ds, metric='Fzsc'):
     return p
 
 
-def roi_stats(ds, rois, resolution_umpx, metric='Fzsc', fsi_metric='FdFF'):
+def roi_stats(ds, rois, resolution_umpx, metric='Fzsc', fsi_metric='FdFF', centroids_um=None):
     """Per-ROI image-response statistics: spatial centroid, peak-driving condition and category,
     and face d'/FSI. Reproduces the non-WIP fields of analysis_for_images.py:2070-2106.
 
     ``rois`` is the suite2p stat array (each entry has 'xpix'/'ypix'); ``resolution_umpx`` is
     md['fov']['resolution_umpx']. Returns a DataFrame indexed by ROI. ``fsi_metric`` is separate from
     ``metric`` because FSI (a ratio index) is only valid on a baseline-relative measure (FdFF), never
-    on z-scored responses -- see face_selectivity_index.
+    on z-scored responses -- see face_selectivity_index. ``centroids_um`` (n_roi, 2), e.g. the corrected
+    positions from ``response_matrix.roi_positions_um``, replaces centroid_px x nominal pixel size in
+    'centroid_um'.
     """
     resp_cond = response_table.stim_window_response(ds, metric).transpose('roi', 'condition').values
     cond_labels = ds['cond'].values
@@ -366,7 +368,8 @@ def roi_stats(ds, rois, resolution_umpx, metric='Fzsc', fsi_metric='FdFF'):
         rows.append({
             'roi': r,
             'centroid_px': centroid_px,
-            'centroid_um': np.asarray(resolution_umpx) * centroid_px,
+            'centroid_um': (np.asarray(resolution_umpx) * centroid_px if centroids_um is None
+                            else np.asarray(centroids_um[r], float)),
             'peak_cond': cond_labels[peak_cond_idx[r]],
             'peak_cond_val': resp_cond[r, peak_cond_idx[r]],
             'cat_of_peak_cond': cats[peak_cond_idx[r]],
@@ -379,10 +382,14 @@ def roi_stats(ds, rois, resolution_umpx, metric='Fzsc', fsi_metric='FdFF'):
 
 
 def process_session(session_path, metrics=('FdFF', 'Fzsc'), responsiveness_metric='Fzsc',
-                    roi_stats_metric='Fzsc', variant=None, baseline_method='medianbw', additive_level='none'):
+                    roi_stats_metric='Fzsc', variant=None, baseline_method='medianbw', additive_level='none',
+                    roi_positions=None):
     """Thin image-paradigm driver: a session path -> the per-ROI image statistics, via the shared
     loaders + container (sessionio.build_session_response_table + the image helpers here).
     ``additive_level`` ('none' by default, 'light' or 'full') is the opt-in display-light subtraction.
+    ``roi_positions`` ('nominal' or 'corrected': the resonant-axis sinusoid undone, see
+    ``response_matrix.roi_positions_um``; None takes ``response_matrix.ROI_POSITIONS_DEFAULT``) sets what
+    'centroid_um' in the per-ROI table holds.
 
     Returns a results dict with the response Dataset, the load context, per-metric face d'/FSI,
     the responsiveness ANOVA p-values, and the per-ROI stats table. Figures are intentionally left
@@ -391,6 +398,8 @@ def process_session(session_path, metrics=('FdFF', 'Fzsc'), responsiveness_metri
     ds, ctx = sessionio.build_session_response_table(
         session_path, variant=variant, baseline_method=baseline_method, additive_level=additive_level)
     ds = attach_condition_metadata(ds, build_condition_metadata(ctx['stimlog']))
+    import response_matrix                                        # imported here: response_matrix imports this module
+    centroids_um, position_info = response_matrix.roi_positions_um(session_path, ctx['s2p'], ctx['md'], roi_positions)
     return {
         'dataset': ds,
         'context': ctx,
@@ -400,5 +409,6 @@ def process_session(session_path, metrics=('FdFF', 'Fzsc'), responsiveness_metri
         'fsi': {m: face_selectivity_index(ds, m) for m in metrics if m != 'Fzsc'},
         'p_anova': responsive_anova(ds, responsiveness_metric),
         'roi_stats': roi_stats(ds, ctx['s2p']['ROIs'], ctx['md']['fov']['resolution_umpx'],
-                               roi_stats_metric),
+                               roi_stats_metric, centroids_um=centroids_um),
+        'roi_positions': position_info['mode'],
     }

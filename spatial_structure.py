@@ -494,7 +494,7 @@ def gate_mask(data, gate, cfg):
 def spatial_chunks(path, chunk_um, min_rois=1):
     md = sessionio.load_metadata(path)
     s2p = sessionio.load_suite2p(path)
-    xy_all = rm.calculate_roi_centroids_um(s2p['ROIs'], md['fov']['resolution_umpx'])
+    xy_all = rm.roi_positions_um(path, s2p, md)[0]      # nominal or corrected, as rm.ROI_POSITIONS_DEFAULT says
     x0, y0 = xy_all.min(0)
     nx = int(np.ceil((xy_all[:, 0].max() - x0 + 1e-6) / chunk_um)); ny = int(np.ceil((xy_all[:, 1].max() - y0 + 1e-6) / chunk_um))
     out = []
@@ -546,6 +546,10 @@ def main():
                          'field). Local statistics always use pairs within 300 um.' % (RMAX_CURVE, LONG_BINS))
     ap.add_argument('--n-perm', type=int, default=1000)
     ap.add_argument('--no-sensitivity', action='store_true')
+    ap.add_argument('--roi-positions', default=rm.ROI_POSITIONS_DEFAULT, choices=rm.ROI_POSITIONS,
+                    help="ROI positions: 'nominal' (column x nominal pixel size) or 'corrected' (the resonant-axis "
+                         'sinusoid of the mROI strips undone, see response_matrix.roi_positions_um). A choice other '
+                         'than the default is named in the output file names')
     a = ap.parse_args()
     rng = np.random.default_rng(0)
     cfg = resolve_session(a.session)
@@ -554,6 +558,10 @@ def main():
     gate = a.gate or cfg['gate']
     tile_um = cfg.get('tile_um', 0) if a.tile_um is None else a.tile_um
     tag = 'gate-%s_rmax%gum' % (gate, a.rmax_um)            # analysis choices in the filename
+    if a.roi_positions != rm.ROI_POSITIONS_DEFAULT:
+        tag += '_pos-%s' % a.roi_positions
+        print('ROI positions: %s' % a.roi_positions)
+    rm.ROI_POSITIONS_DEFAULT = a.roi_positions              # every position below is built through response_matrix
     os.makedirs(OUTDIR, exist_ok=True)
     bg = mean_image(cfg['path'])
     print('session %s: %s' % (slug, cfg['path']))

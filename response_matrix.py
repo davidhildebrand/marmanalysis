@@ -34,23 +34,61 @@ import response_table as rt
 import sessionio
 
 
-def calculate_roi_centroids_um(rois, resolution_umpx):
+# ROI positions. 'nominal' is what every analysis used so far: column x nominal pixel size, as if the columns of the
+# plane were evenly spaced. They are not: the 2pRAM strips are sampled evenly in TIME along the resonant axis, so x is
+# off by up to 9.4% of the half strip width, periodically across every strip (mroi_geometry.py). 'corrected' puts each
+# ROI pixel where its column really sits before averaging. The default is one line here, so that a comparison script
+# can run a whole analysis both ways (set ROI_POSITIONS_DEFAULT) without every driver growing an argument.
+ROI_POSITIONS = ('nominal', 'corrected')
+ROI_POSITIONS_DEFAULT = 'nominal'
+
+
+def calculate_roi_centroids_um(rois, resolution_umpx, x_um=None):
     """Per-ROI spatial centroid in MICRONS, ``(n_roi, 2)``. ``rois`` is the suite2p stat array (each entry has
-    'xpix'/'ypix'); ``resolution_umpx`` is ``md['fov']['resolution_umpx']``. Matches ``images.roi_stats``."""
+    'xpix'/'ypix'); ``resolution_umpx`` is ``md['fov']['resolution_umpx']``. Matches ``images.roi_stats``.
+    ``x_um`` (the true position of every plane column, from ``mroi_geometry.plane_geometry``) replaces the evenly
+    spaced columns: every ROI pixel is placed where its column sits, then the pixels are averaged."""
     res = np.asarray(resolution_umpx, float)
-    return np.array([[r['xpix'].mean(), r['ypix'].mean()] for r in rois], float) * res
+    if x_um is None:
+        return np.array([[r['xpix'].mean(), r['ypix'].mean()] for r in rois], float) * res
+    x_um = np.asarray(x_um, float)
+    return np.array([[x_um[np.asarray(r['xpix'], int)].mean(), r['ypix'].mean() * res[1]] for r in rois], float)
+
+
+def roi_positions_um(session_path, s2p, md, roi_positions=None, overlaps_um=None, layout=None):
+    """ROI centroids in microns for one loaded extraction, and how they were made.
+
+    ``roi_positions``: 'nominal' (column x nominal pixel size), 'corrected' (the resonant-axis sinusoid undone, see
+    the note above ROI_POSITIONS), or None for ROI_POSITIONS_DEFAULT. ``overlaps_um`` and ``layout`` are passed to
+    ``mroi_geometry.plane_geometry``: where the strips sit relative to each other (default: as the header has them,
+    or butted when the metadata says the strips overlap).
+    Returns (xy_um, info); info has 'mode' and, when corrected, the plane geometry without its per-column arrays.
+    'corrected' raises ValueError when the plane cannot be related to the strips: no silent fall back."""
+    mode = ROI_POSITIONS_DEFAULT if roi_positions is None else roi_positions
+    if mode not in ROI_POSITIONS:
+        raise ValueError('roi_positions must be one of %s, got %r' % (ROI_POSITIONS, mode))
+    res = md['fov']['resolution_umpx']
+    if mode == 'nominal':
+        return calculate_roi_centroids_um(s2p['ROIs'], res), {'mode': mode}
+    import mroi_geometry
+    geometry = mroi_geometry.plane_geometry(session_path, s2p['ops'], overlaps_um=overlaps_um, md=md, layout=layout)
+    info = {k: v for k, v in geometry.items() if not (isinstance(v, np.ndarray) and v.size == geometry['n_columns'])}
+    info['mode'] = mode
+    return calculate_roi_centroids_um(s2p['ROIs'], res, geometry['x_um']), info
 
 
 def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_window', variant=None,
                           denoise=False, psn_mode='conservative', normalize=None, reliability_splits=100,
                           neuropil_subtract=True, neucoeff=0.7, roi_subsample=None, roi_subsample_seed=0,
                           equalize_repeats=False, roi_select=None, additive_level='none',
-                          additive_level_smooth_sec=0.0):
+                          additive_level_smooth_sec=0.0, roi_positions=None):
     """Assemble the (roi x condition) response matrix + positions + condition map for one session.
 
     ``roi_subsample`` / ``roi_select`` are passed through to ``sessionio.build_session_response_table`` (random
     subset vs explicit index array, e.g. one spatial tile of a large field). So are ``additive_level`` ('none' by
     default, 'light' or 'full': the opt-in display-light subtraction) and ``additive_level_smooth_sec``.
+    ``roi_positions``: 'nominal' or 'corrected' (see ``roi_positions_um``); None takes ROI_POSITIONS_DEFAULT. The
+    result names the mode used in ``roi_positions``.
 
     Returns a dict for ALL ROIs (no gate applied) so a caller can subset for several gates without
     rebuilding: ``response`` (n_roi, n_cond), ``roi_xy_um`` (n_roi, 2), ``reliability`` (n_roi,),
@@ -95,9 +133,11 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
                           coords={'roi': ds['roi'], 'condition': ds['condition']})
         response = rt.normalize_response(da, method=normalize).values
 
+    roi_xy_um, position_info = roi_positions_um(session_path, ctx['s2p'], ctx['md'], roi_positions)
     return {
         'response': response,
-        'roi_xy_um': calculate_roi_centroids_um(ctx['s2p']['ROIs'], ctx['md']['fov']['resolution_umpx']),
+        'roi_xy_um': roi_xy_um,
+        'roi_positions': position_info['mode'], 'roi_position_info': position_info,
         # Reliability is ALWAYS measured on the RAW (non-denoised) table, even when denoise=True. In-sample
         # denoising collapses within-condition trial scatter -- the very quantity split-half reliability
         # measures -- so reliability computed on denoised trials is spuriously inflated (the same mechanism
