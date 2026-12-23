@@ -64,6 +64,11 @@ parser.add_argument('--keep-bin', action='store_true',
                          'save folder (<save_folder>/plane0/data.bin) instead of the default suite2p/plane0 scratch '
                          'location (~2 bytes/px/frame, e.g. ~17 GB for the Cadbury20221016d152643tUTC session). [default: delete it]')
 parser.add_argument('--no-reg-tif', action='store_true', help='do not write registered TIFF stacks (saves disk).')
+parser.add_argument('--batch-size', type=int, default=None,
+                    help='frames suite2p holds in memory at a time. Every frame is registered on its own against one '
+                         'reference, so this sets the memory needed and not the result. Lower it when a large field '
+                         'does not fit: memory grows with pixels per frame times this number. '
+                         '[default: 2000 above 2000 frames, 1000 above 1000, otherwise the whole recording]')
 parser.add_argument('--indicator', type=str, default='jGCaMP8s',
                     help="indicator for the tau lookup, e.g. 'jGCaMP8s', 'ribo-jGCaMP8s', 'soma-jGCaMP8s'. [default: jGCaMP8s]")
 parser.add_argument('--tag', type=str, default='', help='extra suffix appended to save_folder (e.g. a sweep label).')
@@ -176,6 +181,10 @@ elif md['n_frames'] > 1000:
     batch_size = 1000
 else:
     batch_size = md['n_frames']
+if opts.batch_size is not None:
+    if opts.batch_size < 1:
+        raise argparse.ArgumentTypeError('--batch-size must be at least 1 ({}).'.format(opts.batch_size))
+    batch_size = min(opts.batch_size, md['n_frames'])
 ops['batch_size'] = batch_size
 # ops['subpixel'] = 10  # Precision of subpixel registration (in 1/subpixel steps).
 # ops['maxregshift'] = 0.1  # Max allowed rigid shift as a fraction of frame size.
