@@ -77,11 +77,26 @@ def roi_positions_um(session_path, s2p, md, roi_positions=None, overlaps_um=None
     return calculate_roi_centroids_um(s2p['ROIs'], res, geometry['x_um']), info
 
 
+def roi_seam_distance_um(session_path, s2p, md, overlaps_um=None, layout=None):
+    """Where every ROI of one loaded extraction sits relative to the seams between neighbouring strips: a dict of
+    per-ROI arrays, 'seam_um' (distance of the true centroid from the nearest seam), 'seam_side' (-1 left, +1 right),
+    'seam_index', 'spans_seam' and 'field_edge_um' (see ``mroi_geometry.roi_seam_distance``). ``overlaps_um`` and
+    ``layout`` are passed to ``mroi_geometry.plane_geometry``, as in ``roi_positions_um``.
+
+    Use: tuning is sound next to a seam, trial-to-trial co-variation is not. ROIs on the same side of a seam share a
+    signal that follows the brain's position, and ROIs across it share it with the opposite sign
+    (mROI_undistort_stitch_study.md, "Are ROIs next to a seam trustworthy?"). Measured reach: clear within 12 um,
+    measurable to 20 um. Raises ValueError when the plane cannot be related to the strips: no silent fall back."""
+    import mroi_geometry
+    geometry = mroi_geometry.plane_geometry(session_path, s2p['ops'], overlaps_um=overlaps_um, md=md, layout=layout)
+    return mroi_geometry.roi_seam_distance(s2p['ROIs'], geometry)
+
+
 def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_window', variant=None,
                           denoise=False, psn_mode='conservative', normalize=None, reliability_splits=100,
                           neuropil_subtract=True, neucoeff=0.7, roi_subsample=None, roi_subsample_seed=0,
                           equalize_repeats=False, roi_select=None, additive_level='none',
-                          additive_level_smooth_sec=0.0, roi_positions=None):
+                          additive_level_smooth_sec=0.0, roi_positions=None, seam_distance=False):
     """Assemble the (roi x condition) response matrix + positions + condition map for one session.
 
     ``roi_subsample`` / ``roi_select`` are passed through to ``sessionio.build_session_response_table`` (random
@@ -89,6 +104,9 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
     default, 'light' or 'full': the opt-in display-light subtraction) and ``additive_level_smooth_sec``.
     ``roi_positions``: 'nominal' or 'corrected' (see ``roi_positions_um``); None takes ROI_POSITIONS_DEFAULT. The
     result names the mode used in ``roi_positions``.
+    ``seam_distance``: False by default. True adds ``roi_seam``, where every ROI sits relative to the seams between
+    strips (see ``roi_seam_distance_um``), so that a trial-to-trial analysis can leave out or treat apart the ROIs
+    next to a seam. Nothing is excluded here.
 
     Returns a dict for ALL ROIs (no gate applied) so a caller can subset for several gates without
     rebuilding: ``response`` (n_roi, n_cond), ``roi_xy_um`` (n_roi, 2), ``reliability`` (n_roi,),
@@ -134,7 +152,9 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
         response = rt.normalize_response(da, method=normalize).values
 
     roi_xy_um, position_info = roi_positions_um(session_path, ctx['s2p'], ctx['md'], roi_positions)
+    seam = {'roi_seam': roi_seam_distance_um(session_path, ctx['s2p'], ctx['md'])} if seam_distance else {}
     return {
+        **seam,
         'response': response,
         'roi_xy_um': roi_xy_um,
         'roi_positions': position_info['mode'], 'roi_position_info': position_info,
@@ -162,6 +182,8 @@ def apply_roi_mask(data, roi_mask):
     out = dict(data)
     out.update({'response': data['response'][m], 'roi_xy_um': data['roi_xy_um'][m],
                 'reliability': data['reliability'][m], 'roi_mask': m, 'n_roi': int(m.sum())})
+    if 'roi_seam' in data:
+        out['roi_seam'] = {k: v[m] for k, v in data['roi_seam'].items()}
     return out
 
 

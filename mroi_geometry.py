@@ -1335,7 +1335,10 @@ def plane_geometry(session, ops, overlaps_um=None, md=None, layout=None):
 
     Returns a dict: ``x_um`` and ``dx_um`` (centre and width of every column), ``nominal_um`` (column * nominal pixel,
     the positions used so far), ``y_um_per_px``, ``kind`` ('cut_and_butt' or 'undistorted'), and what it was built
-    from. Raises ValueError when the plane cannot be related to the strips."""
+    from. Also ``seams_um`` and ``field_edges_um``: where neighbouring strips meet and where the field ends along x,
+    in the coordinates of ``x_um`` (for roi_seam_distance). An --undistort movie has them only when the overlaps its
+    stitch used are known: from ``overlaps_um`` or from its ``*_stitch.json`` (stitch_record).
+    Raises ValueError when the plane cannot be related to the strips."""
     md = sessionio.load_metadata(session) if md is None else md
     lx = int(ops['Lx'])
     res = np.asarray(md['fov']['resolution_umpx'], float).ravel()
@@ -1344,12 +1347,22 @@ def plane_geometry(session, ops, overlaps_um=None, md=None, layout=None):
            'nominal_um': np.arange(lx) * float(res[0])}
     if '_preprocd_undist_' in source:
         pixel = float(res[1])
-        stitch = glob.glob(os.path.join(session, os.path.splitext(source)[0] + '_stitch.json'))
-        if stitch:
-            import json
-            with open(stitch[0]) as f:
-                pixel = float(json.load(f)['pixel_um'])
+        record = stitch_record(session, ops)
+        if record:
+            pixel = float(record['pixel_um'])
         out.update(kind='undistorted', x_um=np.arange(lx) * pixel, dx_um=np.full(lx, pixel), pixel_um=pixel)
+        # Where the strips sit on the canvas (stitch_plan): the first strip starts at 0 and column j is centred at
+        # (j + 0.5) pixels, so a tissue position is x_um plus half a pixel. Needs the overlaps the stitch used.
+        given = overlaps_um if overlaps_um is not None else (record or {}).get('overlaps_um')
+        n, strip = md.get('n_strips'), md.get('strip')
+        if given is not None and n and strip is not None:
+            width = float(np.asarray(strip['size_um'])[0])
+            overlaps = np.broadcast_to(np.asarray(given, float), (int(n) - 1,)).copy()
+            left_edges = np.concatenate([[0.0], np.cumsum(width - overlaps)])
+            if abs(lx * pixel - (left_edges[-1] + width)) <= pixel:       # this layout does make a canvas of this width
+                out.update(n_strips=int(n), width_um=width, left_edges=left_edges, overlaps_um=overlaps,
+                           seams_um=0.5 * (left_edges[:-1] + width + left_edges[1:]) - 0.5 * pixel,
+                           field_edges_um=np.array([0.0, left_edges[-1] + width]) - 0.5 * pixel)
         return out
     n, strip = md.get('n_strips'), md.get('strip')
     if not n or strip is None or not md.get('mrois'):
@@ -1424,9 +1437,80 @@ def plane_geometry(session, ops, overlaps_um=None, md=None, layout=None):
             left_edges = centres - centres[0]
     x, dx = plane_columns_um(n, w, f_model, width, overlap_px, left_edges)
     strip_of, raw_px = cut_and_butt_columns(n, w, overlap_px)
+    half = 0.5 * width / w                         # x_um is the tissue position minus half a nominal pixel
     out.update(kind='cut_and_butt', x_um=x, dx_um=dx, n_strips=n, n_px=w, width_um=width, overlap_px=int(overlap_px),
                fill_fraction_temporal=float(f_t), fill_fraction_source=f_source, uniform_sampling=bool(uniform),
-               uniform_sampling_source=u_source, left_edges=left_edges, layout=layout, strip=strip_of, raw_px=raw_px)
+               uniform_sampling_source=u_source, left_edges=left_edges, layout=layout, strip=strip_of, raw_px=raw_px,
+               seams_um=0.5 * (left_edges[:-1] + width + left_edges[1:]) - half,
+               field_edges_um=np.array([left_edges[0], left_edges[-1] + width]) - half)
+    return out
+
+
+def stitch_record(session, ops):
+    """The *_stitch.json that reshape_mrois_to_planes.py --undistort wrote for the movie an extraction read
+    (pixel size, overlaps of the strips, ...), or None. Looked for among the session's files, then next to the movie
+    where the extraction read it (its path in ops)."""
+    import json
+    name = os.path.splitext(sessionio.extraction_source(ops) or '')[0] + '_stitch.json'
+    folders = [session]
+    for key in ('h5py', 'tiff_list', 'filelist'):
+        value = ops.get(key)
+        if isinstance(value, (list, tuple, np.ndarray)):
+            value = value[0] if len(value) else None
+        if value:
+            folders.append(os.path.dirname(str(value)))
+            break
+    for folder in folders:
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            with open(path) as f:
+                return json.load(f)
+    return None
+
+
+def roi_seam_distance(rois, geometry):
+    """Where every ROI sits relative to the seams between neighbouring strips. rois: the suite2p stat array.
+    geometry: plane_geometry of the extraction.
+
+    Why: next to a seam the signal of an ROI follows the brain's position (the strip edge and the start-of-sweep ramp
+    are there), with opposite signs on the two sides of the seam. Tuning is not biased by it, but trial-to-trial
+    measures are: ROIs on the same side of a seam share that signal (mROI_undistort_stitch_study.md, "Are ROIs next
+    to a seam trustworthy?"). How close is too close is the caller's choice.
+
+    The position of an ROI is its TRUE centroid along x (every pixel where its column sits), whatever positions the
+    analysis uses otherwise. A seam is the middle of the tissue two neighbouring strips share where they overlap, the
+    line where they touch, or the middle of the gap between them.
+
+    Returns a dict of per-ROI arrays:
+      'seam_um'        distance of the centroid from the nearest seam, in um of tissue (inf when there is one strip)
+      'seam_side'      -1 left of that seam, +1 right of it (0 when there is one strip)
+      'seam_index'     which seam, counted from the left (-1 when there is one strip)
+      'spans_seam'     the mask has pixels on both sides of a seam (cut-and-butt plane: pixels from two strips)
+      'field_edge_um'  distance of the centroid from the nearest outer edge of the field along x: the outer edges of
+                       the first and the last strip are strip edges too
+    Raises ValueError when the geometry does not say where the seams are (an --undistort movie whose stitch record is
+    not found): no silent fall back."""
+    if 'seams_um' not in geometry:
+        raise ValueError('the plane geometry of %s does not say where the strips meet (an --undistort movie needs its '
+                         '*_stitch.json, or overlaps_um): seam distances cannot be given' % (geometry.get('source') or 'this movie'))
+    x_um, seams = np.asarray(geometry['x_um'], float), np.asarray(geometry['seams_um'], float)
+    edges = np.asarray(geometry['field_edges_um'], float)
+    cols = [np.asarray(r['xpix'], int) for r in rois]
+    cx = np.array([x_um[c].mean() for c in cols], float)
+    n = len(cols)
+    out = {'field_edge_um': np.minimum(cx - edges[0], edges[1] - cx)}
+    if seams.size == 0:
+        out.update(seam_um=np.full(n, np.inf), seam_side=np.zeros(n, int), seam_index=np.full(n, -1),
+                   spans_seam=np.zeros(n, bool))
+        return out
+    k = np.argmin(np.abs(cx[:, None] - seams[None, :]), axis=1) if n else np.zeros(0, int)
+    signed = cx - seams[k]
+    if geometry['kind'] == 'cut_and_butt':
+        strip = geometry['strip']
+        spans = np.array([strip[c].min() != strip[c].max() for c in cols], bool)
+    else:
+        spans = np.array([x_um[c].min() < seams[i] < x_um[c].max() for c, i in zip(cols, k)], bool)
+    out.update(seam_um=np.abs(signed), seam_side=np.where(signed < 0, -1, 1), seam_index=k, spans_seam=spans)
     return out
 
 
