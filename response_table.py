@@ -335,6 +335,27 @@ def face_selectivity_index(resp_vect_cond, is_face, is_nonface_object):
     return fsi
 
 
+def response_window_index(ds, epoch=EPOCH_STIM, framerate=None, offset_response_window_sec=0.0,
+                          response_window_sec=None):
+    """Positions on the ``time`` axis of the per-trial response window that ``trial_response`` reduces: the frames of
+    ``epoch`` by default, shifted by ``offset_response_window_sec`` and ``response_window_sec`` long when given (both
+    need ``framerate``). One place for the rule, so that anything working on the frames of the window (e.g.
+    ``noise_correlation``) cuts the same frames as the response itself."""
+    epoch_idx = np.where(ds['epoch'].values == epoch)[0]
+    if epoch_idx.size == 0:
+        raise ValueError('no %r frames in the response table' % epoch)
+    if offset_response_window_sec == 0.0 and response_window_sec is None:
+        return epoch_idx
+    if framerate is None:
+        raise ValueError('offset_response_window_sec / response_window_sec require framerate')
+    start = int(epoch_idx[0] + round(offset_response_window_sec * framerate))
+    n_win = epoch_idx.size if response_window_sec is None else max(1, int(round(response_window_sec * framerate)))
+    idx = np.arange(max(start, 0), min(start + n_win, ds.sizes['time']))
+    if idx.size == 0:
+        raise ValueError('response window falls outside the trial (offset_response_window_sec/response_window_sec too large)')
+    return idx
+
+
 def trial_response(ds, metric, epoch=EPOCH_STIM, reduce='mean', framerate=None,
                    offset_response_window_sec=0.0, response_window_sec=None):
     """Per-(roi, condition, repeat) response scalar over a per-trial response window.
@@ -358,19 +379,9 @@ def trial_response(ds, metric, epoch=EPOCH_STIM, reduce='mean', framerate=None,
     accept any of them (note 'auc' scales with window length, so keep the window fixed when using it).
     """
     da = _valid(ds, metric)
-    epoch_idx = np.where(ds['epoch'].values == epoch)[0]
-    if epoch_idx.size == 0:
-        raise ValueError('no %r frames in the response table' % epoch)
-    if offset_response_window_sec == 0.0 and response_window_sec is None:
-        idx = epoch_idx
-    else:
-        if framerate is None:
-            raise ValueError('offset_response_window_sec / response_window_sec require framerate')
-        start = int(epoch_idx[0] + round(offset_response_window_sec * framerate))
-        n_win = epoch_idx.size if response_window_sec is None else max(1, int(round(response_window_sec * framerate)))
-        idx = np.arange(max(start, 0), min(start + n_win, ds.sizes['time']))
-        if idx.size == 0:
-            raise ValueError('response window falls outside the trial (offset_response_window_sec/response_window_sec too large)')
+    idx = response_window_index(ds, epoch=epoch, framerate=framerate,
+                                offset_response_window_sec=offset_response_window_sec,
+                                response_window_sec=response_window_sec)
     win = da.isel(time=idx)
     if reduce == 'mean':
         return win.mean('time', skipna=True)
