@@ -10,6 +10,7 @@ import sys
 from warnings import warn
 
 import indicators
+import neuropil_masks
 import sessionio
 
 # TODO Write a function to merge registered TIF files into a single file and also save as registered h5.
@@ -268,6 +269,16 @@ ops['allow_overlap'] = False  # Extract fluorescence signal from overlapping reg
 ops['inner_neuropil_radius'] = 2  # Number of pixels to keep between ROI and neuropil donut. Default '2'.
 ops['min_neuropil_pixels'] = 350  # Minimum number (px) used to compute neuropil.
 ops['lam_percentile'] = 50.0  # Percentile of neuropil area to ignore when excluding cell ROIs. Default '50.0'.
+# Shape of the neuropil mask (DH, 2026-12-27). suite2p's default ('False') grows the mask as the ROI's bounding
+# RECTANGLE, only because that is quick to compute: the rectangle's corners sample neuropil farther from the cell than
+# its sides do. 'True' grows the mask evenly around the ROI's own outline ("circular"), which suite2p itself computes
+# 10 times slower than the rectangle. neuropil_masks.py builds exactly suite2p's circular masks (identical pixels)
+# with one distance transform per ROI, about 200 times faster than suite2p does, so the evenly grown mask now costs
+# less than the rectangle. Reasons and measurements: the header of neuropil_masks.py. Extractions made before this
+# date used the rectangle. Set 'False' to get it back (suite2p's own code then runs unchanged).
+ops['circular_neuropil'] = True
+# Not a suite2p setting: a record in ops.npy of which code built the masks.
+ops['neuropil_mask_builder'] = neuropil_masks.BUILDER if ops['circular_neuropil'] else 'suite2p (rectangle)'
 
 # - Spike deconvolution settings
 ops['spikedetect'] = True
@@ -308,6 +319,9 @@ if opts.tag:
 print('Running suite2p with save_folder: {}'.format(db['save_folder']))
 s2pops = suite2p.default_ops()
 runops = {**s2pops, **ops}
+# suite2p builds its circular neuropil masks slowly; have it call the distance-transform builder for them instead
+# (same masks, see ops['circular_neuropil'] above). The rectangle branch is left to suite2p.
+neuropil_masks.use_in_suite2p()
 ops_out = None  # stays None if run_s2p raises; the ops_in files below are still written for provenance
 try:
     ops_out = suite2p.run_s2p(ops=runops, db=db)
