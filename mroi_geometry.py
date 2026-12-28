@@ -1468,6 +1468,21 @@ def stitch_record(session, ops):
     return None
 
 
+def column_strip(geometry):
+    """The strip (0, 1, ... from the left) that every column of a plane was scanned in. geometry: plane_geometry.
+
+    A cut-and-butt plane keeps whole raw columns, so this is exact. In an --undistort plane the strips are divided at
+    the seam positions, which is the middle of each overlap where neighbours were blended. Used by
+    neuropil_masks.grown_neuropil_masks(column_strip=...) to keep a neuropil mask inside the ROI's own strip.
+    Raises ValueError when the plane's seams are not known (an --undistort movie without its *_stitch.json)."""
+    if 'strip' in geometry:
+        return np.asarray(geometry['strip'], dtype=int)
+    if 'seams_um' in geometry:
+        return np.searchsorted(np.asarray(geometry['seams_um'], float), np.asarray(geometry['x_um'], float)).astype(int)
+    raise ValueError('the strips of this plane are not known: plane_geometry returned no seams (an --undistort movie '
+                     'needs the overlaps of its stitch, from its *_stitch.json or overlaps_um)')
+
+
 def roi_seam_distance(rois, geometry):
     """Where every ROI sits relative to the seams between neighbouring strips. rois: the suite2p stat array.
     geometry: plane_geometry of the extraction.

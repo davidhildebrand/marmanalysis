@@ -38,13 +38,14 @@ def test_extract_traces_numpy_without_neuropil():
 BASE = {'anatomical_only': 3, 'diameter': 14.0, 'cellprob_threshold': -6.0, 'flow_threshold': 0.0, 'spatial_hp_cp': 0.5,
         'pretrained_model': 'cyto', 'max_overlap': 0.75, 'threshold_scaling': 0.2, 'sparse_mode': True,
         'min_neuropil_pixels': 350, 'inner_neuropil_radius': 2, 'allow_overlap': False, 'lam_percentile': 50.0,
-        'neucoeff': 0.7, 'tau': 0.29, 'circular_neuropil': False}      # an anchor from before 2026-12-27: rectangle
+        'neucoeff': 0.7, 'tau': 0.29, 'neuropil_shape': 'rectangle',   # an anchor from before 2026-12-27
+        'neuropil_own_strip': False}
 
 
 def test_variant_name_encodes_detection_and_changed_extraction_keys():
     name = sw.variant_name(BASE, BASE)
     assert name.startswith('cp3_cyto_d14_pt-6_ft0_mo0p75_hp0p5') and '_np' not in name and name.endswith('s2p' + sw.S2P_VERSION.replace('.', ''))
-    assert '_circ' not in name
+    assert '_diamond' not in name and '_disc' not in name and '_rectangle' not in name
     eff = dict(BASE, min_neuropil_pixels=175, inner_neuropil_radius=4, cellprob_threshold=-3.5)
     name = sw.variant_name(eff, BASE)
     assert 'pt-3p5' in name and '_np175' in name and '_in4' in name
@@ -54,14 +55,31 @@ def test_variant_name_encodes_detection_and_changed_extraction_keys():
 
 def test_new_variants_get_the_circular_neuropil_mask_whatever_the_anchor_used():
     eff = sw.effective_settings(BASE, {})
-    assert eff['circular_neuropil'] is True and BASE['circular_neuropil'] is False
-    assert '_circ1_' in sw.variant_name(eff, BASE)                    # never the folder of an older rectangle variant
-    box = sw.effective_settings(BASE, {'circular_neuropil': False})   # --box-neuropil
-    assert box['circular_neuropil'] is False and '_circ' not in sw.variant_name(box, BASE)
-    new_anchor = dict(BASE, circular_neuropil=True)                   # an anchor made from 2026-12-27 on
-    assert '_circ' not in sw.variant_name(sw.effective_settings(new_anchor, {}), new_anchor)
-    assert '_circ0_' in sw.variant_name(sw.effective_settings(new_anchor, {'circular_neuropil': False}), new_anchor)
-    assert 'circular_neuropil' in sw.OVERRIDE_KEYS and sw.FALLBACK['circular_neuropil'] is False
+    assert eff['neuropil_shape'] == 'diamond' and BASE['neuropil_shape'] == 'rectangle'
+    assert '_diamond_' in sw.variant_name(eff, BASE)                  # never the folder of an older rectangle variant
+    box = sw.effective_settings(BASE, {'neuropil_shape': 'rectangle'})   # --neuropil-shape rectangle
+    assert box['neuropil_shape'] == 'rectangle' and '_rectangle' not in sw.variant_name(box, BASE)
+    disc = sw.effective_settings(BASE, {'neuropil_shape': 'disc'})    # --neuropil-shape disc
+    assert '_disc_' in sw.variant_name(disc, BASE)
+    new_anchor = dict(BASE, neuropil_shape='diamond')                 # an anchor made from 2026-12-27 on
+    assert '_diamond' not in sw.variant_name(sw.effective_settings(new_anchor, {}), new_anchor)
+    assert '_rectangle_' in sw.variant_name(sw.effective_settings(new_anchor, {'neuropil_shape': 'rectangle'}), new_anchor)
+    assert '_disc_' in sw.variant_name(sw.effective_settings(new_anchor, {'neuropil_shape': 'disc'}), new_anchor)
+    assert 'neuropil_shape' in sw.OVERRIDE_KEYS and sw.FALLBACK['neuropil_shape'] == 'rectangle'
+    with pytest.raises(ValueError):
+        sw.effective_settings(BASE, {'neuropil_shape': 'circle'})
+
+
+def test_own_strip_neuropil_is_off_unless_asked_and_needs_a_grown_mask():
+    eff = sw.effective_settings(BASE, {})
+    assert eff['neuropil_own_strip'] is False and '_ownstrip' not in sw.variant_name(eff, BASE)
+    own = sw.effective_settings(BASE, {'neuropil_own_strip': True})
+    assert own['neuropil_own_strip'] is True and '_ownstrip1_' in sw.variant_name(own, BASE)
+    anchor_with = dict(BASE, neuropil_shape='diamond', neuropil_own_strip=True)
+    assert sw.effective_settings(anchor_with, {})['neuropil_own_strip'] is True      # inherited from such an anchor
+    assert '_ownstrip0_' in sw.variant_name(sw.effective_settings(anchor_with, {'neuropil_own_strip': False}), anchor_with)
+    with pytest.raises(ValueError):
+        sw.effective_settings(BASE, {'neuropil_own_strip': True, 'neuropil_shape': 'rectangle'})
 
 
 def test_effective_settings_merges_and_rejects_unknown_keys():

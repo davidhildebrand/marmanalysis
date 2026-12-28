@@ -93,8 +93,88 @@ def test_mask_leaves_out_cells_the_roi_and_its_inner_ring():
 
 def test_roi_without_pixels_gets_an_empty_mask():
     cell_pix = np.zeros((20, 20), bool)
-    got = nm.grown_neuropil_masks([np.zeros(0, int), np.array([10])], [np.zeros(0, int), np.array([10])], cell_pix, 2, 50)
-    assert got[0].size == 0 and got[1].size > 50
+    for shape in nm.SHAPES:
+        got = nm.grown_neuropil_masks([np.zeros(0, int), np.array([10])], [np.zeros(0, int), np.array([10])], cell_pix, 2, 50,
+                                      shape=shape)
+        assert got[0].size == 0 and got[1].size > 50
+
+
+# -------------------------------------------------------------------------------------------- the true disc ----
+def disc_written_out(ypix, xpix, cell_pix, inner, min_pixels):
+    """The same rule with the straight-line distance to the ROI, computed pixel by pixel on the full frame."""
+    usable = cell_pix < 0.5
+    yy, xx = np.mgrid[:cell_pix.shape[0], :cell_pix.shape[1]]
+    d2 = ((yy[..., None] - ypix) ** 2 + (xx[..., None] - xpix) ** 2).min(-1)      # squared distance, whole numbers
+    n_ring = int((usable & (d2 <= inner ** 2)).sum())
+    reach, rounds = inner, 0
+    while rounds < 100 and int((usable & (d2 <= reach ** 2)).sum()) - n_ring <= min_pixels:
+        reach += 5
+        rounds += 1
+    return np.flatnonzero(usable & (d2 <= reach ** 2) & (d2 > inner ** 2))
+
+
+@pytest.mark.parametrize('kw', [k for k in SCENES if k['Ly'] * k['Lx'] * k['n_rois'] < 3e6])
+@pytest.mark.parametrize('inner,min_pixels', [(2, 350), (0, 60), (4, 900)])
+def test_disc_is_the_rule_with_straight_line_distance(kw, inner, min_pixels):
+    ypixs, xpixs, cell_pix = scene(**kw)
+    got = nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, inner, min_pixels, shape='disc')
+    for y, x, mask in zip(ypixs, xpixs, got):
+        np.testing.assert_array_equal(mask, disc_written_out(y, x, cell_pix, inner, min_pixels))
+
+
+def test_disc_is_round_where_the_diamond_is_not():
+    """One-pixel ROI in an empty frame: the diamond reaches as far along rows as the disc and 0.71 as far diagonally."""
+    cell_pix = np.zeros((101, 101), bool)
+    y, x = [np.array([50])], [np.array([50])]
+    reach = {}
+    for shape in nm.SHAPES:
+        my, mx = np.unravel_index(nm.grown_neuropil_masks(y, x, cell_pix, 2, 350, shape=shape)[0], cell_pix.shape)
+        dy, dx = np.abs(my - 50), np.abs(mx - 50)
+        on_diagonal = dy == dx
+        reach[shape] = (dx[dy == 0].max(), np.hypot(dy, dx)[on_diagonal].max(), np.hypot(dy, dx).max())
+    along, diagonal, farthest = reach['disc']
+    assert diagonal > 0.9 * along and farthest <= along                 # round: no pixel beyond the reach along a row
+    along, diagonal, farthest = reach['diamond']
+    assert abs(diagonal / along - 2 ** -0.5) < 0.06 and farthest == along
+    with pytest.raises(ValueError):
+        nm.grown_neuropil_masks(y, x, cell_pix, 2, 350, shape='circle')
+
+
+# ------------------------------------------------------------------------------- masks inside the own strip ----
+def test_own_strip_masks_use_only_the_strip_of_their_roi():
+    kw = dict(seed=5, Ly=60, Lx=400, n_rois=50, radius=(3.0, 8.0))
+    ypixs, xpixs, cell_pix = scene(**kw)
+    strips = np.repeat(np.arange(5), 80)                               # five strips of 80 columns
+    free = nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350)
+    crossed = 0
+    for shape in nm.SHAPES:
+        own = nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, shape=shape, column_strip=strips)
+        for y, x, mask, loose in zip(ypixs, xpixs, own, free):
+            mine = strips[int(np.rint(x.mean()))]
+            assert (strips[mask % 400] == mine).all() and len(mask) > 350
+            if shape == 'diamond':
+                # the same as calling the pixels of every other strip "cells", on the full frame
+                blocked = cell_pix | (strips != mine)[None, :]
+                np.testing.assert_array_equal(mask, written_out(y, x, blocked, 2, 350))
+                if (strips[loose % 400] == mine).all():
+                    np.testing.assert_array_equal(mask, loose)          # nothing to cut: the mask is unchanged
+                else:
+                    crossed += 1
+                    assert not np.array_equal(mask, loose)
+    assert crossed >= 5                                                # the scene does put masks across seams
+    with pytest.raises(ValueError):
+        nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, column_strip=strips[:-1])
+
+
+def test_column_strip_of_a_plane():
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import mroi_geometry as mg
+    np.testing.assert_array_equal(mg.column_strip({'strip': [0, 0, 1, 1, 2]}), [0, 0, 1, 1, 2])
+    # an --undistort plane: columns left of a seam belong to the left strip
+    got = mg.column_strip({'x_um': np.arange(10) * 3.0, 'seams_um': np.array([8.5, 20.0])})
+    np.testing.assert_array_equal(got, [0, 0, 0, 1, 1, 1, 1, 2, 2, 2])
+    with pytest.raises(ValueError):
+        mg.column_strip({'x_um': np.arange(10) * 3.0})
 
 
 # ------------------------------------------------------------------------------------------- against suite2p ----
@@ -129,6 +209,26 @@ def test_use_in_suite2p_replaces_only_the_circular_branch_and_reaches_create_mas
             np.testing.assert_array_equal(a, b)
         for a, b in zip(circ, masks.create_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, circular=True)):
             np.testing.assert_array_equal(np.sort(a), b)
+        # the disc goes through the same replaced branch; asking again switches the shape, the rectangle stays suite2p's
+        assert nm.use_in_suite2p('disc') is installed and installed.shape == 'disc'
+        disc = nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, shape='disc')
+        got = masks.create_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, circular=True)
+        assert any(not np.array_equal(np.sort(a), b) for a, b in zip(circ, disc))      # really another mask
+        for a, b in zip(disc, got):
+            np.testing.assert_array_equal(a, b)
+        for a, b in zip(box, masks.create_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, circular=False)):
+            np.testing.assert_array_equal(a, b)
+        # the own-strip rule is passed on the same way, and switched off again by the next call without it
+        strips = np.repeat(np.arange(3), 40)
+        assert nm.use_in_suite2p('diamond', column_strip=strips).column_strip is strips
+        got = masks.create_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, circular=True)
+        for a, b in zip(nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, column_strip=strips), got):
+            np.testing.assert_array_equal(a, b)
+        assert all((strips[m % 120] == strips[int(np.rint(x.mean()))]).all() for m, x in zip(got, xpixs))
+        assert nm.use_in_suite2p('diamond').shape == 'diamond' and installed.column_strip is None
+        assert nm.circular_setting('rectangle') is False and nm.circular_setting('diamond') and nm.circular_setting('disc')
+        with pytest.raises(ValueError):
+            nm.use_in_suite2p('circle')
         # the pipeline's own entry point: create_masks must end up in the replacement (it looks the name up when called)
         calls = []
         real = nm.grown_neuropil_masks

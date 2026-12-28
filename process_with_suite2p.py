@@ -70,19 +70,32 @@ parser.add_argument('--batch-size', type=int, default=None,
                          'reference, so this sets the memory needed and not the result. Lower it when a large field '
                          'does not fit: memory grows with pixels per frame times this number. '
                          '[default: 2000 above 2000 frames, 1000 above 1000, otherwise the whole recording]')
+parser.add_argument('--neuropil-shape', type=str, default='diamond', choices=['rectangle', 'diamond', 'disc'],
+                    help="shape of the neuropil mask around every ROI. 'diamond' = suite2p's own \"circular\" mask (grown "
+                         "along rows and columns), built fast; 'disc' = a true round surround (straight-line distance), "
+                         "NOT reproducible with stock suite2p; 'rectangle' = suite2p's default, as in every extraction "
+                         "made before 2026-12-27. See neuropil_masks.py. [default: diamond]")
+parser.add_argument('--neuropil-own-strip', action='store_true',
+                    help='keep every neuropil mask inside the scan strip of its ROI, so that it never averages pixels '
+                         'scanned 31 to 43 ms before or after the ROI (2pRAM strips). Removes the sign flip of pair '
+                         'correlations at the seams of 3 um/px sessions; not a suite2p option; needs an HDF5 movie '
+                         'and a diamond or disc shape. See neuropil_masks.py. [default: off]')
 parser.add_argument('--indicator', type=str, default='jGCaMP8s',
                     help="indicator for the tau lookup, e.g. 'jGCaMP8s', 'ribo-jGCaMP8s', 'soma-jGCaMP8s'. [default: jGCaMP8s]")
 parser.add_argument('--tag', type=str, default='', help='extra suffix appended to save_folder (e.g. a sweep label).')
 opts = parser.parse_args()
 
 if os.path.isfile(opts.source):
-    source = opts.source
+    # Absolute from here on: suite2p stores these paths in ops.npy (save path, movie path), and later readers must
+    # find the files whatever folder they are started from. It also keeps a path given relative to the working
+    # folder from being joined to its own folder a second time further down (found 2026-12-21).
+    source = os.path.abspath(opts.source)
     source_path = os.path.split(source)[0]
     source_base = os.path.basename(source)
     source_name = os.path.splitext(source_base)[0]
     source_ext = os.path.splitext(source_base)[1]
 else:
-    raise argparse.ArgumentTypeError('Source file does not exist ({}).'.format(opts.sourcefile))
+    raise argparse.ArgumentTypeError('Source file does not exist ({}).'.format(opts.source))
 
 preproc_str = opts.preprocstr
 
@@ -129,7 +142,9 @@ db['move_bin'] = bool(opts.keep_bin)
 ppext = os.path.splitext(os.path.basename(source_preproc))[1]
 if ppext == '.h5' or ppext == '.hdf5':
     # db['h5py'] = [os.path.join(source_path, source_preproc)]
-    db['h5py'] = os.path.join(source_path, source_preproc)
+    # source_preproc comes from the glob above and already holds its folder. Joining source_path in front again was
+    # harmless only for absolute paths (os.path.join drops what precedes an absolute part) and doubled relative ones.
+    db['h5py'] = source_preproc
     db['h5py_key'] = 'data'
 elif ppext == '.tif' or ppext == '.tiff':
     db['tiff_list'] = [source_preproc]
@@ -275,10 +290,32 @@ ops['lam_percentile'] = 50.0  # Percentile of neuropil area to ignore when exclu
 # 10 times slower than the rectangle. neuropil_masks.py builds exactly suite2p's circular masks (identical pixels)
 # with one distance transform per ROI, about 200 times faster than suite2p does, so the evenly grown mask now costs
 # less than the rectangle. Reasons and measurements: the header of neuropil_masks.py. Extractions made before this
-# date used the rectangle. Set 'False' to get it back (suite2p's own code then runs unchanged).
-ops['circular_neuropil'] = True
-# Not a suite2p setting: a record in ops.npy of which code built the masks.
-ops['neuropil_mask_builder'] = neuropil_masks.BUILDER if ops['circular_neuropil'] else 'suite2p (rectangle)'
+# date used the rectangle: --neuropil-shape rectangle brings it back (suite2p's own code then runs unchanged).
+# --neuropil-shape disc gives a true round surround instead (straight-line distance). That one is NOT a suite2p
+# option: it also runs with circular_neuropil = True, so only the two records below tell it from the diamond.
+ops['circular_neuropil'] = neuropil_masks.circular_setting(opts.neuropil_shape)
+# Not suite2p settings: records in ops.npy of the shape asked for and of the code that built the masks.
+ops['neuropil_shape'] = opts.neuropil_shape
+ops['neuropil_mask_builder'] = neuropil_masks.BUILDERS[opts.neuropil_shape]
+# Optional and off by default: masks that stay inside the scan strip of their ROI (--neuropil-own-strip; the header of
+# neuropil_masks.py says what it repairs and its limits). The strip of every column of the plane comes from the
+# session metadata and the width of the movie.
+ops['neuropil_own_strip'] = bool(opts.neuropil_own_strip)
+neuropil_column_strip = None
+if opts.neuropil_own_strip:
+    if opts.neuropil_shape == 'rectangle':
+        raise argparse.ArgumentTypeError('--neuropil-own-strip needs --neuropil-shape diamond or disc: the rectangle '
+                                         'is built by suite2p itself.')
+    if ppext not in ('.h5', '.hdf5'):
+        raise argparse.ArgumentTypeError('--neuropil-own-strip needs an HDF5 movie (to read the plane width).')
+    import h5py
+    import mroi_geometry
+    with h5py.File(source_preproc, 'r') as h5file:
+        plane_width = int(h5file[db['h5py_key']].shape[-1])
+    neuropil_column_strip = mroi_geometry.column_strip(
+        mroi_geometry.plane_geometry(source_path, {'Lx': plane_width, 'h5py': source_preproc}, md=md))
+    print('Neuropil masks stay inside their own strip: {} strips across {} columns.'.format(
+        len(np.unique(neuropil_column_strip)), plane_width))
 
 # - Spike deconvolution settings
 ops['spikedetect'] = True
@@ -320,8 +357,10 @@ print('Running suite2p with save_folder: {}'.format(db['save_folder']))
 s2pops = suite2p.default_ops()
 runops = {**s2pops, **ops}
 # suite2p builds its circular neuropil masks slowly; have it call the distance-transform builder for them instead
-# (same masks, see ops['circular_neuropil'] above). The rectangle branch is left to suite2p.
-neuropil_masks.use_in_suite2p()
+# (same masks for 'diamond', a true disc for 'disc'; see ops['circular_neuropil'] above). The rectangle branch is left
+# to suite2p.
+if opts.neuropil_shape != 'rectangle':
+    neuropil_masks.use_in_suite2p(opts.neuropil_shape, column_strip=neuropil_column_strip)
 ops_out = None  # stays None if run_s2p raises; the ops_in files below are still written for provenance
 try:
     ops_out = suite2p.run_s2p(ops=runops, db=db)

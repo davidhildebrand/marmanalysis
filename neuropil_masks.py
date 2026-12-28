@@ -36,41 +36,96 @@ records ``circular_neuropil = True`` in its ops.npy.
 
 THREE THINGS TO KNOW
   * "Circular" is suite2p's word. The steps run along rows and columns, so the outline is the ROI's own shape with
-    slanted corners (a diamond around every ROI pixel), not a disc. A Euclidean distance transform would give a true
-    disc at the same speed, but no stock suite2p setting would reproduce it, so it is not used.
+    slanted corners (a diamond around every ROI pixel), not a disc. A Euclidean distance transform gives a true disc
+    at nearly the same speed, but no stock suite2p setting would reproduce it, so it is an option and not the default
+    (``shape='disc'``, further down).
   * Extractions made before 2026-12-27 used the rectangle. The two masks of one ROI share about two thirds of their
     pixels (median 0.68 on Curly20231103d162355tUTC, 0.65 on Cadbury20221016d152643tUTC), so Fneu and the
     neuropil-corrected traces of a new extraction are not sample for sample those of an old one.
     ``circular_neuropil`` in ops.npy says which one an extraction has.
   * Neither shape knows about 2pRAM strip seams, and this choice does not repair what happens there (a mask that
-    reaches into the neighboring strip mixes pixels scanned 31 to 43 ms apart: mROI_undistort_stitch_study.md). For the
-    same number of pixels the circular mask is wider along rows and columns (median 40 against 31 columns on
-    Curly20231103d162355tUTC), so somewhat MORE masks cross a seam (20.5% against 15.4% of ROIs there, 23.0% against
-    19.7% on Cadbury20221016d152643tUTC), while an ROI right at a seam keeps slightly more of its mask in its own
-    strip (0.56 against 0.54 within 6 um on Curly, 0.61 against 0.58 on Cadbury).
+    reaches into the neighboring strip mixes pixels scanned 31 to 43 ms apart: mROI_undistort_stitch_study.md; the
+    repair is the own-strip option further down). For the same number of pixels the circular mask is wider along rows
+    and columns (median 40 against 31 columns on Curly20231103d162355tUTC), so somewhat MORE masks cross a seam (20.5%
+    against 15.4% of ROIs there, 23.0% against 19.7% on Cadbury20221016d152643tUTC), while an ROI right at a seam
+    keeps slightly more of its mask in its own strip (0.56 against 0.54 within 6 um on Curly, 0.61 against 0.58 on
+    Cadbury).
 
-    grown_neuropil_masks(ypixs, xpixs, cell_pix, ...)   the masks, same arguments and output as suite2p's function
-    use_in_suite2p()                                    make suite2p call it for circular_neuropil = True
+THE TRUE DISC, AS AN OPTION (DH, 2026-12-27: "Even if we don't ultimately use it, I would like the option")
+``shape='disc'`` measures the distance to the ROI in a straight line (Euclidean distance transform) instead of along
+rows and columns. Everything else is suite2p's rule, unchanged: the inner ring, the pixels of cells left out, 5 pixels
+per round until the mask holds more than ``min_neuropil_pixels``. The result is a ring of even width around the ROI's
+outline, which is what the Suite2p paper describes: pixels averaged in a "donut"-like area around the ROI, drawn as
+annuli in its Figure 3 (Pachitariu et al. 2016, bioRxiv, https://doi.org/10.1101/061507). Neither that paper nor
+suite2p's code or settings give a reason for the rectangle or for growing by four neighbors, other than speed.
+  * NOT A SUITE2P OPTION. No setting of stock suite2p gives these masks, so an extraction made with ``shape='disc'``
+    can only be reproduced with this module. It still runs under ``circular_neuropil = True`` (that is the branch of
+    suite2p this module replaces), so ops.npy also records ``neuropil_shape = 'disc'`` and the builder's name. Read
+    THOSE to tell a disc from a diamond.
+  * Measured 2026-12-27 on both sessions (mROI_undistort_stitch_study.md): rectangle, diamond, and disc give traces of
+    the same level, the same frame-to-frame noise, and the same coupling of F to Fneu, within 1%. Corrected traces
+    agree at r 0.985 to 0.997 between shapes. So the disc is the cleaner definition, not a measured improvement.
+  * At the same number of rounds a disc holds more pixels than a diamond (median 542 against 429 on Curly, 506
+    against 474 on Cadbury), and it takes about 1.5 times as long to build (5.4 s against 3.5 s for 14,619 ROIs).
+
+MASKS THAT STAY IN THE ROI'S OWN STRIP, AS AN OPTION, OFF BY DEFAULT (built 2026-12-27, after the test given here)
+A 2pRAM plane is stitched from strips that are scanned one after another: the same row of two neighboring strips is 31
+to 43 ms apart. A neuropil mask that reaches across a seam therefore averages pixels scanned at two different moments,
+and the neuropil correction subtracts the neighboring strip's moment from an ROI of this strip. With ``column_strip``
+(the strip of every column of the plane, ``mroi_geometry.column_strip``) a mask may use only pixels of the strip under
+the ROI's mean column, and grows along the strip instead until it holds enough of them.
+  * Why: on Curly20231103d162355tUTC (3 um pixels, a fifth of the masks cross a seam) trial-to-trial correlations of
+    pairs 30 to 60 um apart are 0.087 for two ROIs on the same side of a seam and -0.028 across it, against 0.048 in
+    the strip interior. With own-strip masks they are 0.058 and +0.002, and with the brain's position regressed out
+    as well 0.035 and 0.031 against 0.041: the seam effect is gone. Tuning is not affected either way (selective ROIs
+    106 against 110, the difference being threshold crossings). Details: mROI_undistort_stitch_study.md.
+  * Not needed where masks hardly reach a seam: Cadbury20221016d152643tUTC (1 um pixels) shows no sign flip.
+  * Limits. The masks are drawn on the REGISTERED plane, and registration moves every frame by the brain's
+    displacement, so "the strip of a column" is exact only on average: off by the brain's motion along x (0.4 pixel SD
+    on Curly, 4 pixels on Cadbury). An ROI that itself spans a seam is given the strip of its mean column. In an
+    ``--undistort`` plane with blended overlaps the strips are divided at the middle of each overlap.
+  * Not a suite2p option, with either shape. ops.npy records ``neuropil_own_strip = True``.
+
+    grown_neuropil_masks(ypixs, xpixs, cell_pix, ..., shape=, column_strip=)   the masks, same output as suite2p's
+    use_in_suite2p(shape=, column_strip=)                       make suite2p call it for circular_neuropil = True
 """
 import numpy as np
-from scipy.ndimage import distance_transform_cdt
+from scipy.ndimage import distance_transform_cdt, distance_transform_edt
 
 EXTEND_BY = 5        # pixels added per round: hard-coded in suite2p.extraction.masks.create_neuropil_masks
 MAX_ROUNDS = 100     # suite2p stops growing after this many rounds, however few pixels the mask holds
-BUILDER = 'neuropil_masks.grown_neuropil_masks (city-block distance transform; same pixels as suite2p circular_neuropil=True)'
+SHAPES = ('diamond', 'disc')   # 'diamond' = suite2p's circular_neuropil = True; 'rectangle' is suite2p's own default code
+BUILDERS = {'diamond': 'neuropil_masks.grown_neuropil_masks (city-block distance transform; same pixels as suite2p '
+                       'circular_neuropil=True)',
+            'disc': 'neuropil_masks.grown_neuropil_masks (Euclidean distance transform: a true disc around the ROI; NOT a '
+                    'suite2p option)',
+            'rectangle': 'suite2p (rectangle)'}
+BUILDER = BUILDERS['diamond']
 
 
-def grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius=2, min_neuropil_pixels=350):
-    """suite2p's ``circular_neuropil = True`` neuropil masks, from one distance transform per ROI.
+def grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius=2, min_neuropil_pixels=350, shape='diamond',
+                         column_strip=None):
+    """Neuropil masks grown evenly around every ROI, from one distance transform per ROI.
 
     ypixs, xpixs : per ROI, the rows and columns of its pixels
     cell_pix     : (Ly, Lx), nonzero where a pixel belongs to a detected cell (suite2p's create_cell_pix); those pixels
                    are never part of a neuropil mask
-    Returns a list with one array per ROI: the mask's pixels as flat indices (row * Lx + column), ascending, exactly as
-    suite2p.extraction.masks.create_neuropil_masks(..., circular=True) returns them.
+    shape        : 'diamond' = distance along rows and columns, exactly suite2p's ``circular_neuropil = True``;
+                   'disc' = straight-line distance, a true round surround (see the module header)
+    column_strip : None, or the strip of every column of the plane (length Lx, ``mroi_geometry.column_strip``). Then a
+                   mask uses only pixels of the strip under the ROI's mean column (see the module header)
+    Returns a list with one array per ROI: the mask's pixels as flat indices (row * Lx + column), ascending, as
+    suite2p.extraction.masks.create_neuropil_masks returns them (for 'diamond' without ``column_strip``, the same
+    pixels as its circular=True).
     """
+    if shape not in SHAPES:
+        raise ValueError('shape must be one of %s, not %r' % (', '.join(SHAPES), shape))
     cell_pix = np.asarray(cell_pix)
     Ly, Lx = cell_pix.shape
+    if column_strip is not None:
+        column_strip = np.asarray(column_strip)
+        if column_strip.shape != (Lx,):
+            raise ValueError('column_strip must name the strip of each of the %d columns, got shape %s' % (Lx, column_strip.shape))
     usable = cell_pix < 0.5
     inner, min_pixels = int(inner_neuropil_radius), int(min_neuropil_pixels)
     masks = []
@@ -88,8 +143,17 @@ def grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius=2, min_ne
             x0, x1 = max(0, xpix.min() - margin), min(Lx, xpix.max() + margin + 1)
             roi = np.zeros((y1 - y0, x1 - x0), dtype=bool)
             roi[ypix - y0, xpix - x0] = True
-            steps = distance_transform_cdt(~roi, metric='taxicab')    # steps along rows and columns to the ROI
+            if shape == 'diamond':
+                steps = distance_transform_cdt(~roi, metric='taxicab')    # steps along rows and columns to the ROI
+            else:
+                # Straight-line distance, rounded UP to whole pixels: "within k pixels" is then steps <= k, exactly
+                # (the square root of a whole number that is a perfect square comes out exact, so ceil is safe).
+                steps = np.ceil(distance_transform_edt(~roi)).astype(np.int64)
             ok = usable[y0:y1, x0:x1]
+            if column_strip is not None:
+                # only pixels scanned in the ROI's own strip count and can be taken: the mask grows along the strip
+                own = column_strip[int(np.rint(xpix.mean()))]
+                ok = ok & (column_strip[x0:x1] == own)[None, :]
             within = np.cumsum(np.bincount(steps[ok], minlength=margin + 1))   # usable pixels within each distance
             whole_frame = y0 == 0 and x0 == 0 and y1 == Ly and x1 == Lx
             complete_to = np.inf if whole_frame else margin
@@ -112,26 +176,41 @@ def grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius=2, min_ne
     return masks
 
 
-def use_in_suite2p():
-    """Make suite2p build its ``circular_neuropil = True`` masks with :func:`grown_neuropil_masks`.
+def circular_setting(shape):
+    """The value suite2p's ``circular_neuropil`` must have for a shape: False only for its own rectangle."""
+    if shape not in SHAPES + ('rectangle',):
+        raise ValueError('neuropil shape must be rectangle, %s, not %r' % (' or '.join(SHAPES), shape))
+    return shape != 'rectangle'
+
+
+def use_in_suite2p(shape='diamond', column_strip=None):
+    """Make suite2p build its ``circular_neuropil = True`` masks with :func:`grown_neuropil_masks`, in this shape
+    and, with ``column_strip``, inside each ROI's own strip.
 
     suite2p.extraction.masks.create_masks looks its mask builder up by name when it runs, so replacing that name is
     enough for the whole pipeline (suite2p 0.14.x and 1.x alike). Only the circular branch is replaced: with
-    ``circular_neuropil = False`` suite2p's own rectangle code runs, untouched. Calling this twice is harmless.
-    The caller still has to ASK for the circular mask (``ops['circular_neuropil'] = True``, or
-    ``settings['extraction']['circular_neuropil'] = True`` in suite2p 1.x). Returns the replacement.
+    ``circular_neuropil = False`` suite2p's own rectangle code runs, untouched. The caller still has to ASK for the
+    circular branch (``ops['circular_neuropil'] = True``, or ``settings['extraction']['circular_neuropil'] = True`` in
+    suite2p 1.x; :func:`circular_setting` gives the value for a shape). suite2p has no way to pass a shape or a strip
+    layout along, so both are held here: calling this again sets them for the runs that follow (``column_strip=None``
+    turns the own-strip rule off again). Returns the replacement.
     """
+    if shape not in SHAPES:
+        raise ValueError('shape must be one of %s, not %r' % (', '.join(SHAPES), shape))
     import suite2p.extraction as s2p_extraction
     import suite2p.extraction.masks as s2p_masks
     stock = s2p_masks.create_neuropil_masks
-    if getattr(stock, 'stock', None) is not None:                # already replaced
+    if getattr(stock, 'stock', None) is not None:                # already replaced: only shape and strips may change
+        stock.shape, stock.column_strip = shape, column_strip
         return stock
 
     def create_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius=2, min_neuropil_pixels=350, circular=False):
         if not circular:
             return stock(ypixs, xpixs, cell_pix, inner_neuropil_radius, min_neuropil_pixels, circular=False)
-        return grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius, min_neuropil_pixels)
+        return grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius, min_neuropil_pixels,
+                                    shape=create_neuropil_masks.shape, column_strip=create_neuropil_masks.column_strip)
 
+    create_neuropil_masks.shape, create_neuropil_masks.column_strip = shape, column_strip
     create_neuropil_masks.stock = stock                          # suite2p's own function, for tests and comparisons
     create_neuropil_masks.__doc__ = stock.__doc__
     s2p_masks.create_neuropil_masks = create_neuropil_masks
