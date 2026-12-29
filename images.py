@@ -329,6 +329,7 @@ def face_selectivity_index(ds, metric='FdFF'):
 def responsive_anova(ds, metric='Fzsc'):
     """Per-ROI one-way ANOVA p-value across conditions over the stimulus window
     (analysis_for_images.py:1800-1802). Excluded trials are dropped via the mask."""
+    response_table.check_metric(ds, metric)        # dF/F without the additive level taken off: a warning
     stim = ds[metric].where(~ds['excluded']).where(ds['epoch'] == response_table.EPOCH_STIM)
     arr = stim.transpose('roi', 'condition', 'repeat', 'time').values
     n_roi, n_cond = arr.shape[0], arr.shape[1]

@@ -87,6 +87,10 @@ def test_load_additive_level_modes_smoothing_and_refusals(tmp_path):
     assert abs(info['mean_light'] - light.mean()) < 0.5 and abs(info['mean_baseline'] - baseline.mean()) < 1e-3
     only_light, _ = sessionio.load_additive_level(session, n_frames=n, mode='light', **old)
     assert np.allclose(only_light, mean - baseline, atol=1e-4)           # the baseline wander stays out of it
+    only_baseline, info_b = sessionio.load_additive_level(session, n_frames=n, mode='baseline', **old)
+    assert np.allclose(only_baseline, baseline, atol=1e-4) and info_b['mode'] == 'baseline'   # the light stays in
+    assert np.allclose(only_light + only_baseline, full, atol=1e-4)       # the two parts make up the whole
+    assert sessionio.ADDITIVE_LEVEL_MODES == ('none', 'light', 'baseline', 'full')
 
     smooth, _ = sessionio.load_additive_level(session, n_frames=n, mode='light', smooth_sec=5.0, framerate=6.0, **old)
     assert np.std(smooth[50:250] - 30.0) < 0.5 * np.std(only_light[50:250] - 30.0)          # less noise
@@ -139,6 +143,9 @@ def test_the_level_is_put_into_the_units_of_the_extraction_and_refused_when_they
     # 3. given directly
     given, _ = load(session, mode='full', scale=0.5, shift=20.0)
     assert np.allclose(given, 10.0)
+    # the shift belongs to the baseline part: baseline -30 + shift 80, halved; with the light (15) it is 'full' (40)
+    base, _ = load(session, mode='baseline', variant='suite2p_october')
+    assert np.allclose(base, 25.0)
 
     # writing the file again for another movie keeps what was recorded
     mg.save_flyback_level(os.path.join(session, 'acq_00001_flyback_level.npz'),
@@ -195,6 +202,45 @@ def test_subtracting_the_level_removes_a_shared_offset_and_is_off_by_default():
         sessionio.compute_fluorescence_metrics(f, 6.0, additive_level=level[:-1])
 
 
+def test_reading_dff_without_the_full_level_warns_and_z_scores_do_not():
+    """dF/F divides by F0, so whatever the additive level adds to F0 makes it wrong. Reading 'FdFF' from a table or
+    from a session's traces that did not have the FULL level subtracted warns. z-scores never do, and neither does a
+    table that does not say how it was built."""
+    import warnings
+    import xarray as xr
+    import response_table as rt
+    import images
+    import noise_correlation
+    rng = np.random.default_rng(5)
+    n_roi, n_cond, n_rep, n_t = 4, 3, 5, 8
+    values = rng.normal(size=(n_roi, n_cond, n_rep, n_t))
+    ds = xr.Dataset({m: (('roi', 'condition', 'repeat', 'time'), values) for m in ('FdFF', 'Fzsc')},
+                    coords={'excluded': (('condition', 'repeat'), np.zeros((n_cond, n_rep), bool)),
+                            'epoch': ('time', np.array([rt.EPOCH_ISI_PRE] * 2 + [rt.EPOCH_STIM] * 4 + [rt.EPOCH_ISI_POST] * 2))})
+
+    def raised(fn):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            fn()
+        return [w for w in caught if issubclass(w.category, rt.AdditiveLevelWarning)]
+
+    for mode, expect in (('none', True), ('light', True), ('baseline', True), ('full', False), (None, False)):
+        table = ds.copy()
+        if mode is not None:
+            table.attrs['additive_level'] = mode
+        for use in (lambda: rt.stim_window_response(table, 'FdFF'), lambda: images.responsive_anova(table, 'FdFF'),
+                    lambda: noise_correlation.window_residuals(table, 'FdFF')):
+            assert bool(raised(use)) is expect, mode
+        assert not raised(lambda: rt.stim_window_response(table, 'Fzsc'))          # z-scores: never
+        traces = sessionio.Traces(FdFF=values, Fzsc=values, F0=values)
+        traces.additive_level = mode
+        assert bool(raised(lambda: traces['FdFF'])) is expect
+        assert not raised(lambda: traces['Fzsc']) and not raised(lambda: dict(traces.items()))
+    message = str(raised(lambda: rt.check_metric(ds.assign_attrs(additive_level='none'), 'FdFF'))[0].message)
+    assert 'detector baseline' in message and 'display light' in message and "additive_level='full'" in message
+    assert 'display light' not in str(raised(lambda: rt.check_metric(ds.assign_attrs(additive_level='light'), 'FdFF'))[0].message)
+
+
 def test_response_table_builder_takes_the_option_and_defaults_to_none():
     """Real session, skipped without data or without a measured flyback level: the default records 'none' and equals
     the table built before the option existed; 'light' and 'full' change dF/F a little and z-scores hardly at all."""
@@ -208,8 +254,13 @@ def test_response_table_builder_takes_the_option_and_defaults_to_none():
     kw = dict(roi_select=sel, equalize_repeats=True)
     ds0, ctx0 = sessionio.build_session_response_table(session, **kw)
     assert ctx0['additive_level'] == {'mode': 'none'}
-    for mode in ('light', 'full'):
+    assert ds0.attrs['additive_level'] == 'none' and ctx0['traces'].additive_level == 'none'
+    import response_table as rt
+    with pytest.warns(rt.AdditiveLevelWarning):
+        rt.stim_window_response(ds0, 'FdFF')
+    for mode in ('light', 'baseline', 'full'):
         ds, ctx = sessionio.build_session_response_table(session, additive_level=mode, **kw)
+        assert ds.attrs['additive_level'] == mode and ctx['traces'].additive_level == mode
         assert ctx['additive_level']['mode'] == mode and 15.0 < ctx['additive_level']['mean_light'] < 40.0
         z0, z = ds0['Fzsc'].values.ravel(), ds['Fzsc'].values.ravel()
         ok = np.isfinite(z0) & np.isfinite(z)

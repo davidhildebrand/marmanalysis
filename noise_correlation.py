@@ -79,6 +79,7 @@ def window_residuals(ds, metric='Fzsc', dtype=np.float32, **window):
     Returns (resid, dof): resid is (n_roi, n_trials, n_frames), and dof is the number of trials minus the number of
     conditions, the divisor that makes every covariance below unbiased."""
     idx = rt.response_window_index(ds, **window)
+    rt.check_metric(ds, metric)                    # dF/F without the additive level taken off: a warning
     x = ds[metric].transpose('roi', 'condition', 'repeat', 'time').values
     excluded = ds['excluded'].transpose('condition', 'repeat').values
     blocks, dof = [], 0

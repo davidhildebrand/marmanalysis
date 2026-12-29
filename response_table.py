@@ -220,8 +220,47 @@ def map_stimlog_values_to_cells(stimlog, values, cond_col='cond'):
     return out
 
 
+# dF/F and the additive level (DH, 2026-12-29: "generate warnings if using dF/F without additive level adjustment").
+# dF/F divides by the baseline F0, so F0 has to be the fluorescence of the cell and nothing else. As extracted, every
+# trace also holds what a pixel reads with NO fluorescence: the detector baseline (about -30 counts), the light of the
+# stimulus display (+12 to +30 counts while it is on), and, for movies written from 2024-08 to 2026-12, a shift that
+# the preprocessing added (+80 to +110 counts, halved by suite2p). That sum sits in F0 and makes dF/F wrong by the
+# ratio of the true F0 to the F0 used: about a third too small where the shift is present. A z-score ('Fzsc') is NOT
+# affected, because an offset changes neither the fluctuations nor their SD. Only ``additive_level='full'``
+# (sessionio.build_session_response_table) takes all of it off. The warning is raised where dF/F is READ from a table
+# or from a session's traces, so an analysis on z-scores stays silent.
+DFF_METRICS = ('FdFF',)
+ADDITIVE_LEVEL_LEFT_IN = {
+    'none': 'the detector baseline, the stimulus-display light and any shift added at preprocessing',
+    'light': 'the detector baseline and any shift added at preprocessing',
+    'baseline': 'the stimulus-display light'}
+
+
+class AdditiveLevelWarning(UserWarning):
+    """dF/F was read from traces whose additive level was not (fully) subtracted."""
+
+
+def warn_if_dff_without_additive_level(metric, additive_level, stacklevel=3):
+    """Warn when ``metric`` is a dF/F and ``additive_level`` (the mode the traces were built with) leaves part of the
+    additive level in F0. Silent for other metrics, for 'full', and when the mode is not known (None)."""
+    if metric in DFF_METRICS and additive_level in ADDITIVE_LEVEL_LEFT_IN:
+        warn("dF/F ('%s') is used from traces built with additive_level='%s': F0 still contains %s, so dF/F is off by "
+             "the ratio of the true baseline to that F0. Build the table with additive_level='full' "
+             "(sessionio.build_session_response_table), or use the z-score ('Fzsc'), which an additive level does "
+             "not change." % (metric, additive_level, ADDITIVE_LEVEL_LEFT_IN[additive_level]),
+             AdditiveLevelWarning, stacklevel=stacklevel)
+
+
+def check_metric(ds, metric, stacklevel=4):
+    """The dF/F warning for a metric about to be read from a response table (see above). The table carries the mode
+    it was built with in ``ds.attrs['additive_level']``; a table without it (built straight from traces) is not
+    judged."""
+    warn_if_dff_without_additive_level(metric, ds.attrs.get('additive_level'), stacklevel=stacklevel)
+
+
 def _valid(ds, metric):
     """Metric values with excluded trials masked to NaN (without mutating ds)."""
+    check_metric(ds, metric)
     return ds[metric].where(~ds['excluded'])
 
 

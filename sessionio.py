@@ -472,7 +472,21 @@ def load_suite2p(session_path, variant=None, threshold_cellprob=0.0):
 # in a small file: written next to the data by reshape_mrois_to_planes.py, or into <output>/flyback_level by
 # ``mroi_geometry.py --session <slug> --flyback-level`` for sessions that were preprocessed before.
 FLYBACK_LEVEL_TAG = '_flyback_level'
-ADDITIVE_LEVEL_MODES = ('none', 'light', 'full')
+# What is subtracted from every trace: nothing, the display light only, the detector baseline only (with the shift a
+# preprocessing step may have added, which is an offset of the same kind), or both ('full' = 'light' + 'baseline').
+ADDITIVE_LEVEL_MODES = ('none', 'light', 'baseline', 'full')
+
+
+class Traces(dict):
+    """The traces of one session (compute_fluorescence_metrics) as build_session_response_table hands them out in
+    ``context['traces']``: a plain dict that also knows which additive level was subtracted, and raises the dF/F
+    warning (response_table.warn_if_dff_without_additive_level) when 'FdFF' is read from it without the full level
+    taken off. Looping over the items does not warn; only asking for 'FdFF' by name does."""
+    additive_level = None
+
+    def __getitem__(self, key):
+        response_table.warn_if_dff_without_additive_level(key, self.additive_level)
+        return dict.__getitem__(self, key)
 
 
 def flyback_level_file(session_path):
@@ -513,12 +527,17 @@ def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0
       'light'  only what the stimulus display adds: the level minus the detector baseline of the same frame (the
                histogram peak of the flyback samples, which photons do not move). Traces keep the baseline they have
                always had, wander included, so a with-and-without comparison isolates the effect of the light.
+      'baseline'  only the detector baseline of each frame (and the preprocessing shift, see Units): the display
+               light stays in. The counterpart of 'light', so that each of the two parts can be taken off on its own
+               and their effects told apart; 'light' and 'baseline' together are 'full'.
 
     Units. The level is measured on the RAW recording, but F is not always in raw counts: from 2024-08 to 2026-12
     reshape_mrois_to_planes.py saved unsigned values, adding the absolute value of the recording's minimum to every
     pixel (``shift``, about 100 counts), and suite2p HALVES unsigned input (``scale`` 0.5). So
-    ``F = scale * (raw + shift)`` and what is subtracted is ``scale * (level + shift)`` for 'full' and
-    ``scale * light`` for 'light'. The two numbers are resolved, first hit wins, from
+    ``F = scale * (raw + shift)`` and what is subtracted is ``scale * (level + shift)`` for 'full',
+    ``scale * light`` for 'light' and ``scale * (baseline + shift)`` for 'baseline'. Movies written since 2026-12-20
+    are signed and unshifted (scale 1, shift 0), so for them the subtraction is in raw counts and nothing has to be
+    converted. The two numbers are resolved, first hit wins, from
       1. ``scale`` and ``shift`` given here
       2. the level file's record for the extraction ``variant`` (its suite2p folder name), measured from the
          extraction's own mean image (mroi_geometry.extraction_calibrations)
@@ -535,7 +554,7 @@ def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0
     FileNotFoundError when the session has no flyback-level file and ValueError when its length is not ``n_frames``:
     the level is never guessed or cropped."""
     if mode not in ADDITIVE_LEVEL_MODES or mode == 'none':
-        raise ValueError("mode must be 'light' or 'full', got %r" % (mode,))
+        raise ValueError("mode must be 'light', 'baseline' or 'full', got %r" % (mode,))
     path = flyback_level_file(session_path)
     if path is None:
         raise FileNotFoundError(
@@ -574,7 +593,8 @@ def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0
             'the raw recording are not known. %s knows extractions [%s] and movies [%s]. Run `python mroi_geometry.py '
             '--session <session> --flyback-level` with the raw recording in the session folder, or pass scale= and shift=.'
             % (variant, source, os.path.basename(path), ', '.join(extractions) or 'none', ', '.join(movies) or 'none'))
-    level = scale * (mean + shift) if mode == 'full' else scale * (mean - baseline)
+    level = {'full': scale * (mean + shift), 'light': scale * (mean - baseline),
+             'baseline': scale * (baseline + shift)}[mode]
     if smooth_sec and smooth_sec > 0:
         if not framerate:
             raise ValueError('smooth_sec needs the framerate')
@@ -711,9 +731,13 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
 
     Additive level / display-light subtraction (opt-in). ``additive_level='none'`` (the DEFAULT) changes nothing
     and loads nothing. ``'light'`` subtracts the stimulus-display light of every frame from F and Fneu before
-    anything else; ``'full'`` subtracts the detector baseline as well, so that zero means no fluorescence
+    anything else; ``'baseline'`` subtracts the detector baseline of every frame instead (with the preprocessing
+    shift of older movies); ``'full'`` subtracts both, so that zero means no fluorescence
     (load_additive_level; ``additive_level_smooth_sec`` smooths the level first). Needs the session's flyback-level
     file and raises when there is none. ``context['additive_level']`` records what was applied.
+    dF/F needs 'full': F0 otherwise holds the level and dF/F is off. The table (``ds.attrs['additive_level']``) and
+    ``context['traces']`` remember the mode, and READING dF/F from either without 'full' raises
+    ``response_table.AdditiveLevelWarning`` (z-scores are not affected and raise nothing).
 
     ROI selection (large sessions). ``roi_subsample=N`` takes a seeded random subset of N ROIs; ``roi_select``
     takes an EXPLICIT index array into the loaded (cellinds-ordered) ROI arrays instead -- e.g. every ROI whose
@@ -764,9 +788,12 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
         level, level_info = load_additive_level(session_path, n_frames=s2p['Frois'].shape[1], mode=additive_level,
                                                 smooth_sec=additive_level_smooth_sec, framerate=md['framerate'],
                                                 **extraction_identity(s2p))
-    traces = compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method,
-                                          fneu=s2p['Fneu'], neucoeff=neucoeff,
-                                          neuropil_subtract=neuropil_subtract, additive_level=level)
+    traces = Traces(compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method,
+                                                 fneu=s2p['Fneu'], neucoeff=neucoeff,
+                                                 neuropil_subtract=neuropil_subtract, additive_level=level))
+    # Which additive level these traces had subtracted travels with them (and with the table, below): dF/F read from
+    # them without the full level taken off raises response_table.AdditiveLevelWarning. z-scores are not affected.
+    traces.additive_level = additive_level
     n_frames = s2p['Frois'].shape[1]
 
     stimlog, stim_prov = load_stimlog(session_path, paradigm=paradigm)
@@ -774,10 +801,12 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
     n_samp_isi, n_samp_stim = derive_trial_timing(stimlog, md.get('stim_locked_to_acqfr', True))
     stimlog = trim_to_imaged_trials(stimlog, n_frames, n_samp_isi, n_samp_stim)
 
+    # A plain dict of the same arrays: sorting every metric into the table is not "using dF/F" and must not warn.
     ds = response_table.build_response_table(
-        traces, stimlog, n_samp_isi, n_samp_stim, framerate=md['framerate'],
+        dict(traces.items()), stimlog, n_samp_isi, n_samp_stim, framerate=md['framerate'],
         equalize_repeats=equalize_repeats)
     ds = attach_blank_flags(ds, stimlog)
+    ds.attrs['additive_level'] = additive_level
     context = {'md': md, 's2p': s2p, 'traces': traces, 'stimlog': stimlog,
                'n_samp_isi': n_samp_isi, 'n_samp_stim': n_samp_stim, 'stim_provenance': stim_prov,
                'neuropil': {'subtracted': bool(neuropil_subtract and s2p['Fneu'] is not None),
