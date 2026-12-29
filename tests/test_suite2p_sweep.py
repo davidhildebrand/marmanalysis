@@ -54,20 +54,27 @@ def test_variant_name_encodes_detection_and_changed_extraction_keys():
 
 
 def test_new_variants_get_the_circular_neuropil_mask_whatever_the_anchor_used():
+    import neuropil_masks
     eff = sw.effective_settings(BASE, {})
-    assert eff['neuropil_shape'] == 'diamond' and BASE['neuropil_shape'] == 'rectangle'
-    assert '_diamond_' in sw.variant_name(eff, BASE)                  # never the folder of an older rectangle variant
+    # the default shape is one line in neuropil_masks.py, shared with process_with_suite2p.py: the circle about the
+    # ROI's centre of mass since 2026-12-29
+    assert sw.NEUROPIL_SHAPE == neuropil_masks.DEFAULT_SHAPE == 'circle'
+    assert eff['neuropil_shape'] == 'circle' and BASE['neuropil_shape'] == 'rectangle'
+    assert '_circle_' in sw.variant_name(eff, BASE)                   # never the folder of an older rectangle variant
     box = sw.effective_settings(BASE, {'neuropil_shape': 'rectangle'})   # --neuropil-shape rectangle
     assert box['neuropil_shape'] == 'rectangle' and '_rectangle' not in sw.variant_name(box, BASE)
     disc = sw.effective_settings(BASE, {'neuropil_shape': 'disc'})    # --neuropil-shape disc
     assert '_disc_' in sw.variant_name(disc, BASE)
-    new_anchor = dict(BASE, neuropil_shape='diamond')                 # an anchor made from 2026-12-27 on
-    assert '_diamond' not in sw.variant_name(sw.effective_settings(new_anchor, {}), new_anchor)
+    assert '_diamond_' in sw.variant_name(sw.effective_settings(BASE, {'neuropil_shape': 'diamond'}), BASE)
+    new_anchor = dict(BASE, neuropil_shape='circle')                  # an anchor made from 2026-12-29 on
+    assert '_circle' not in sw.variant_name(sw.effective_settings(new_anchor, {}), new_anchor)
     assert '_rectangle_' in sw.variant_name(sw.effective_settings(new_anchor, {'neuropil_shape': 'rectangle'}), new_anchor)
     assert '_disc_' in sw.variant_name(sw.effective_settings(new_anchor, {'neuropil_shape': 'disc'}), new_anchor)
+    older = dict(BASE, neuropil_shape='diamond')                      # an anchor made from 2026-12-27 to 2026-12-29
+    assert '_circle_' in sw.variant_name(sw.effective_settings(older, {}), older)
     assert 'neuropil_shape' in sw.OVERRIDE_KEYS and sw.FALLBACK['neuropil_shape'] == 'rectangle'
     with pytest.raises(ValueError):
-        sw.effective_settings(BASE, {'neuropil_shape': 'circle'})
+        sw.effective_settings(BASE, {'neuropil_shape': 'hexagon'})
 
 
 def test_own_strip_neuropil_is_off_unless_asked_and_needs_a_grown_mask():

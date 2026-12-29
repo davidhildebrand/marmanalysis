@@ -34,10 +34,11 @@ Run (Cellpose-SAM):
 Override keys (plan file / CLI): anatomical_only, diameter, cellprob_threshold, flow_threshold, spatial_hp_cp,
 pretrained_model, max_overlap, threshold_scaling, sparse_mode, min_neuropil_pixels, inner_neuropil_radius,
 neuropil_shape, allow_overlap, lam_percentile, neucoeff, tau. Anything not overridden is taken from the anchor's
-ops_in.npy, with ONE exception: the neuropil mask is grown evenly around the ROI (neuropil_shape = 'diamond', which is
-suite2p's circular_neuropil = True) in every new variant, whatever the anchor used (DH, 2026-12-27; neuropil_masks.py
-says why). --neuropil-shape rectangle brings suite2p's default rectangle back, --neuropil-shape disc gives a true
-round surround, which stock suite2p cannot reproduce (same file). In a plan: "neuropil_shape": "disc".
+ops_in.npy, with ONE exception: the neuropil mask of every new variant has the shape neuropil_masks.DEFAULT_SHAPE,
+whatever the anchor used (since 2026-12-29 'circle': one circle about the ROI's center of mass; from 2026-12-27 to
+then 'diamond', which is suite2p's circular_neuropil = True; neuropil_masks.py says why). --neuropil-shape rectangle
+brings suite2p's default rectangle back, diamond its own circular mask, and disc a ring of even width around the ROI's
+outline; circle and disc cannot be reproduced with stock suite2p (same file). In a plan: "neuropil_shape": "disc".
 --neuropil-own-strip (plan: "neuropil_own_strip": true; off unless the anchor had it) keeps every neuropil mask inside
 the scan strip of its ROI; it needs the anchor to sit in its session folder, whose metadata gives the strip layout.
 """
@@ -79,10 +80,10 @@ FALLBACK = {'spatial_hp_cp': 0, 'pretrained_model': 'cyto', 'threshold_scaling':
             'neucoeff': 0.7, 'max_overlap': 0.75, 'anatomical_only': 0, 'diameter': 0, 'cellprob_threshold': 0.0,
             'flow_threshold': 0.4, 'tau': 1.0, 'neuropil_shape': 'rectangle', 'neuropil_own_strip': False}
 # The neuropil mask of every NEW variant is grown evenly around the ROI and not as suite2p's default rectangle, even
-# when the anchor used the rectangle (DH, 2026-12-27). 'diamond' = suite2p's own circular masks, built about 200 times
-# faster by neuropil_masks.py, whose header gives the reasons and the measurements. 'disc' (a true round surround,
-# not a suite2p option) and 'rectangle' are there on request.
-NEUROPIL_SHAPE = 'diamond'
+# when the anchor used the rectangle (DH, 2026-12-27). Which evenly grown shape is one line in neuropil_masks.py
+# (DEFAULT_SHAPE; 'circle' since 2026-12-29, 'diamond' before), so that this script and process_with_suite2p.py always
+# agree. Its header gives the reasons and the measurements. The other shapes are there on request.
+NEUROPIL_SHAPE = neuropil_masks.DEFAULT_SHAPE
 # Registration outputs carried from the anchor into every variant (suite2p 1.x reads them from reg_outputs.npy;
 # session_qc.py reads the shifts from ops.npy).
 REG_KEYS = ('yrange', 'xrange', 'badframes', 'meanImg', 'meanImgE', 'refImg', 'xoff', 'yoff', 'corrXY', 'xoff1', 'yoff1',
@@ -132,9 +133,9 @@ def effective_settings(base, over):
             raise KeyError('unknown override %r (allowed: %s)' % (k, ', '.join(OVERRIDE_KEYS)))
         if v is not None:
             eff[k] = v
-    neuropil_masks.circular_setting(eff['neuropil_shape'])       # raises on anything but rectangle / diamond / disc
+    neuropil_masks.circular_setting(eff['neuropil_shape'])       # raises on anything but the four known shapes
     if eff['neuropil_own_strip'] and eff['neuropil_shape'] == 'rectangle':
-        raise ValueError('neuropil_own_strip needs neuropil_shape diamond or disc: the rectangle is built by suite2p itself')
+        raise ValueError('neuropil_own_strip needs neuropil_shape circle, diamond or disc: the rectangle is built by suite2p itself')
     if V1 and int(eff['anatomical_only']) > 0 and eff['pretrained_model'] in ('cyto', 'cyto2', 'cyto3', 'nuclei'):
         print('NOTE: suite2p %s / cellpose 4 only ship the Cellpose-SAM model; using pretrained_model="cpsam" instead of %r'
               % (S2P_VERSION, eff['pretrained_model']))
@@ -208,7 +209,9 @@ def run_v014(anchor_ops, reg_file, out_plane, eff, column_strip=None):
     # suite2p only knows circular_neuropil True / False; the shape itself is held by neuropil_masks (its header).
     ops['circular_neuropil'] = neuropil_masks.circular_setting(eff['neuropil_shape'])
     if eff['neuropil_shape'] != 'rectangle':
-        neuropil_masks.use_in_suite2p(eff['neuropil_shape'], column_strip=column_strip)
+        # pixel_x_per_y: recorded by process_with_suite2p.py for an anchor whose movie has pixels that are not square
+        neuropil_masks.use_in_suite2p(eff['neuropil_shape'], column_strip=column_strip,
+                                      x_per_y=float(anchor_ops.get('pixel_x_per_y', 1.0)))
     ops['neuropil_mask_builder'] = neuropil_masks.BUILDERS[eff['neuropil_shape']]
     if int(eff.get('anatomical_only', 0)) == 3 and 'meanImg' in ops:
         # Detection reads meanImgE as-is, so it must correspond to THIS variant's diameter (see enhanced_mean_image).
@@ -308,8 +311,9 @@ def run_v1(anchor_ops, reg_file, out_plane, eff, device, torch_extract=False, ce
                            allow_overlap=bool(eff['allow_overlap']), snr_threshold=0.0,
                            circular_neuropil=neuropil_masks.circular_setting(eff['neuropil_shape']))
     if eff['neuropil_shape'] != 'rectangle':
-        # diamond = suite2p's circular masks built fast; disc and the own-strip rule: the header of neuropil_masks.py
-        neuropil_masks.use_in_suite2p(eff['neuropil_shape'], column_strip=column_strip)
+        # diamond = suite2p's circular masks built fast; circle, disc and the own-strip rule: the header of neuropil_masks.py
+        neuropil_masks.use_in_suite2p(eff['neuropil_shape'], column_strip=column_strip,
+                                      x_per_y=float(anchor_ops.get('pixel_x_per_y', 1.0)))
     for k in ('baseline', 'win_baseline', 'sig_baseline', 'prctile_baseline'):
         if k in anchor_ops:
             s['dcnv_preprocess'][k] = anchor_ops[k]
@@ -433,10 +437,11 @@ def main():
     ap.add_argument('--threshold-scaling', dest='threshold_scaling', type=float, default=None)
     ap.add_argument('--min-neuropil-pixels', dest='min_neuropil_pixels', type=int, default=None)
     ap.add_argument('--inner-neuropil-radius', dest='inner_neuropil_radius', type=int, default=None)
-    ap.add_argument('--neuropil-shape', dest='neuropil_shape', choices=['rectangle', 'diamond', 'disc'], default=None,
-                    help="shape of the neuropil mask: 'diamond' = suite2p's own \"circular\" mask built fast, 'disc' = a "
-                         "true round surround (not reproducible with stock suite2p), 'rectangle' = suite2p's default "
-                         '[default: diamond, see neuropil_masks.py]')
+    ap.add_argument('--neuropil-shape', dest='neuropil_shape', choices=['rectangle', 'diamond', 'disc', 'circle'], default=None,
+                    help="shape of the neuropil mask: 'circle' = one circle about the ROI's center of mass, 'diamond' = "
+                         "suite2p's own \"circular\" mask built fast, 'disc' = a ring of even width around the ROI's "
+                         "outline, 'rectangle' = suite2p's default; circle and disc are not reproducible with stock "
+                         'suite2p [default: %s, see neuropil_masks.py]' % NEUROPIL_SHAPE)
     ap.add_argument('--neuropil-own-strip', dest='neuropil_own_strip', action='store_const', const=True, default=None,
                     help='keep every neuropil mask inside the scan strip of its ROI (see neuropil_masks.py) '
                          '[default: as the anchor, which is off unless it was extracted with it]')

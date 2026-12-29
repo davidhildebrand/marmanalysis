@@ -136,8 +136,69 @@ def test_disc_is_round_where_the_diamond_is_not():
     assert diagonal > 0.9 * along and farthest <= along                 # round: no pixel beyond the reach along a row
     along, diagonal, farthest = reach['diamond']
     assert abs(diagonal / along - 2 ** -0.5) < 0.06 and farthest == along
+    along, diagonal, farthest = reach['circle']
+    assert diagonal > 0.9 * along and farthest <= along                 # round as well
     with pytest.raises(ValueError):
-        nm.grown_neuropil_masks(y, x, cell_pix, 2, 350, shape='circle')
+        nm.grown_neuropil_masks(y, x, cell_pix, 2, 350, shape='hexagon')
+
+
+# --------------------------------------------------------------------- the circle about the centre of mass ----
+def circle_written_out(ypix, xpix, cell_pix, inner, min_pixels, x_per_y=1.0):
+    """The 'circle' rule pixel by pixel on the full frame: one circle about the mean row and column of the ROI,
+    without the ROI and the pixels within ``inner`` of its outline; the radius starts where the circle just holds
+    the ROI plus that ring and grows 5 per round until more than ``min_pixels`` usable pixels are inside."""
+    usable = cell_pix < 0.5
+    yy, xx = np.mgrid[:cell_pix.shape[0], :cell_pix.shape[1]]
+    cy, cx = ypix.mean(), xpix.mean()
+    from_centre = np.hypot(yy - cy, (xx - cx) * x_per_y)
+    to_roi = np.sqrt(((yy[..., None] - ypix) ** 2 + ((xx[..., None] - xpix) * x_per_y) ** 2).min(-1))
+    free = usable & (to_roi > inner)
+    start = np.hypot(ypix - cy, (xpix - cx) * x_per_y).max() + inner
+    radius = start
+    for k in range(1, 101):
+        radius = start + 5 * k
+        if int((free & (from_centre <= radius)).sum()) > min_pixels:
+            break
+    return np.flatnonzero(free & (from_centre <= radius))
+
+
+@pytest.mark.parametrize('kw', [k for k in SCENES if k['Ly'] * k['Lx'] * k['n_rois'] < 3e6])
+@pytest.mark.parametrize('inner,min_pixels', [(2, 350), (0, 60), (4, 900)])
+def test_circle_is_the_rule_written_out(kw, inner, min_pixels):
+    ypixs, xpixs, cell_pix = scene(**kw)
+    got = nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, inner, min_pixels, shape='circle')
+    for y, x, mask in zip(ypixs, xpixs, got):
+        np.testing.assert_array_equal(mask, circle_written_out(y, x, cell_pix, inner, min_pixels))
+
+
+def test_circle_does_not_copy_the_outline_of_the_roi():
+    """A long thin ROI in an empty frame. The disc follows its outline, so it reaches much farther from the centre
+    along the ROI than across it. The circle reaches equally far from the centre in every direction."""
+    cell_pix = np.zeros((161, 161), bool)
+    y, x = [np.full(31, 80)], [np.arange(65, 96)]                       # one row, 31 columns, centre (80, 80)
+    far = {}
+    for shape in ('disc', 'circle'):
+        my, mx = np.unravel_index(nm.grown_neuropil_masks(y, x, cell_pix, 2, 350, shape=shape)[0], cell_pix.shape)
+        far[shape] = (np.abs(mx[my == 80] - 80).max(), np.abs(my[mx == 80] - 80).max())   # along the ROI, across it
+    assert far['disc'][0] > far['disc'][1] + 10
+    assert abs(far['circle'][0] - far['circle'][1]) <= 1
+    my, mx = np.unravel_index(nm.grown_neuropil_masks(y, x, cell_pix, 2, 350, shape='circle')[0], cell_pix.shape)
+    assert np.hypot(my - 80, mx - 80).max() <= far['circle'][0] + 1e-9   # nothing outside the circle
+    to_roi = np.hypot(my[:, None] - y[0][None, :], mx[:, None] - x[0][None, :]).min(1)
+    assert to_roi.min() > 2                                              # the ROI and the ring around it are left out
+
+
+def test_circle_is_round_in_the_tissue_when_pixels_are_not_square():
+    """x pixels half the size of y pixels (x_per_y = 0.5): the mask spans twice as many columns as rows."""
+    cell_pix = np.zeros((161, 321), bool)
+    y, x = [np.array([80, 80])], [np.array([160, 161])]
+    mask = nm.grown_neuropil_masks(y, x, cell_pix, 2, 350, shape='circle', x_per_y=0.5)[0]
+    my, mx = np.unravel_index(mask, cell_pix.shape)
+    rows, cols = np.abs(my - 80).max(), np.abs(mx - 160.5).max()
+    assert abs(cols / rows - 2.0) < 0.15
+    np.testing.assert_array_equal(mask, circle_written_out(y[0], x[0], cell_pix, 2, 350, x_per_y=0.5))
+    with pytest.raises(ValueError):
+        nm.grown_neuropil_masks(y, x, cell_pix, 2, 350, shape='circle', x_per_y=0.0)
 
 
 # ------------------------------------------------------------------------------- masks inside the own strip ----
@@ -202,9 +263,9 @@ def test_use_in_suite2p_replaces_only_the_circular_branch_and_reaches_create_mas
     box = stock(ypixs, xpixs, cell_pix, 2, 350, circular=False)
     circ = stock(ypixs, xpixs, cell_pix, 2, 350, circular=True)
     try:
-        installed = nm.use_in_suite2p()
+        installed = nm.use_in_suite2p('diamond')
         assert masks.create_neuropil_masks is installed and installed.stock is stock
-        assert nm.use_in_suite2p() is installed                         # a second call does not wrap it again
+        assert nm.use_in_suite2p('diamond') is installed                # a second call does not wrap it again
         for a, b in zip(box, masks.create_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, circular=False)):
             np.testing.assert_array_equal(a, b)
         for a, b in zip(circ, masks.create_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, circular=True)):
@@ -227,8 +288,19 @@ def test_use_in_suite2p_replaces_only_the_circular_branch_and_reaches_create_mas
         assert all((strips[m % 120] == strips[int(np.rint(x.mean()))]).all() for m, x in zip(got, xpixs))
         assert nm.use_in_suite2p('diamond').shape == 'diamond' and installed.column_strip is None
         assert nm.circular_setting('rectangle') is False and nm.circular_setting('diamond') and nm.circular_setting('disc')
+        assert nm.circular_setting('circle')
         with pytest.raises(ValueError):
-            nm.use_in_suite2p('circle')
+            nm.use_in_suite2p('hexagon')
+        # the circle about the centre of mass, the default shape, with the pixel shape passed on
+        assert nm.DEFAULT_SHAPE == 'circle' and nm.use_in_suite2p().shape == 'circle' and installed.x_per_y == 1.0
+        got = masks.create_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, circular=True)
+        for a, b in zip(nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, shape='circle'), got):
+            np.testing.assert_array_equal(a, b)
+        assert nm.use_in_suite2p('circle', x_per_y=0.5).x_per_y == 0.5
+        got = masks.create_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, circular=True)
+        for a, b in zip(nm.grown_neuropil_masks(ypixs, xpixs, cell_pix, 2, 350, shape='circle', x_per_y=0.5), got):
+            np.testing.assert_array_equal(a, b)
+        nm.use_in_suite2p('diamond')
         # the pipeline's own entry point: create_masks must end up in the replacement (it looks the name up when called)
         calls = []
         real = nm.grown_neuropil_masks

@@ -3,6 +3,12 @@
 """Neuropil masks for suite2p extractions: the surround of an ROI grown evenly in every direction ("circular"), built
 with ONE distance transform per ROI. Used for every new extraction (DH's decision, 2026-12-27).
 
+FOUR SHAPES, and which one new extractions get. 'rectangle' is suite2p's default and every extraction made before
+2026-12-27 has it. 'diamond' is suite2p's own "circular" option, built fast here, the default from 2026-12-27 to
+2026-12-29. 'disc' is a ring of even width around the ROI's outline. 'circle' is one circle about the ROI's center
+of mass and is the DEFAULT SINCE 2026-12-29 (``DEFAULT_SHAPE``). Each has its own section below. The sections are in
+the order the shapes were built, so the first ones speak of the diamond as "this module".
+
 WHAT A NEUROPIL MASK IS
 suite2p reads an ROI's neuropil trace (Fneu) as the plain mean of the pixels of a mask around the ROI. The mask starts
 ``inner_neuropil_radius`` pixels outside the ROI, leaves out every pixel that belongs to a detected cell, and is grown
@@ -86,34 +92,98 @@ the ROI's mean column, and grows along the strip instead until it holds enough o
     ``--undistort`` plane with blended overlaps the strips are divided at the middle of each overlap.
   * Not a suite2p option, with either shape. ops.npy records ``neuropil_own_strip = True``.
 
-    grown_neuropil_masks(ypixs, xpixs, cell_pix, ..., shape=, column_strip=)   the masks, same output as suite2p's
-    use_in_suite2p(shape=, column_strip=)                       make suite2p call it for circular_neuropil = True
+THE CIRCLE ABOUT THE ROI'S CENTER OF MASS, THE DEFAULT FOR NEW EXTRACTIONS SINCE 2026-12-29 (DH: "The neuropil being
+a circle from the cell ROI center of mass seems like the most sensible approach to me", and, on leaving stock suite2p
+behind: "we can also just share our code to make sure people can run the same analysis")
+``shape='circle'``: every usable pixel inside ONE circle drawn about the ROI's center of mass, except the ROI itself
+and the pixels within ``inner_neuropil_radius`` of its outline.
+  * Why this one. The three shapes above all grow from the ROI's OUTLINE (or its bounding box), so the surround
+    inherits the ROI's shape. On a cut-and-butt 2pRAM plane that shape is itself distorted: the resonant mirror
+    samples evenly in time, so a round cell is drawn up to 1.4 times wider than tall at a strip edge and narrower at
+    its center (mroi_geometry.py). A circle about one point does not copy the outline, whatever the ROI looks like:
+    the neuropil is always sampled out to the same distance from the cell's center, in every direction.
+  * The rule, kept as close to suite2p's as the shape allows. The center is the mean row and mean column of the
+    ROI's pixels (suite2p hands this code the pixels of an ROI, not their weights). The circle starts where it
+    just holds the whole ROI plus the inner ring, and its radius grows 5 pixels per round (suite2p's step) until the
+    mask holds more than ``min_neuropil_pixels`` usable pixels, for at most 100 rounds. Pixels of detected cells are
+    left out, as in every shape.
+  * Pixels that are not square (``x_per_y``). An ``--undistort`` movie made with ``--canvas_pixel_um`` is finer
+    along x than along y. A circle in pixels would then be an ellipse in the tissue. ``x_per_y`` (the x pixel size
+    divided by the y pixel size, 1 for square pixels) makes every distance of this shape a distance in units of the
+    y pixel, so the circle is round in the tissue. Only this shape uses it: the other three count steps in pixels.
+  * NOT A SUITE2P OPTION. Like the disc it runs under ``circular_neuropil = True``; ops.npy records
+    ``neuropil_shape = 'circle'`` and the builder's name. Measured 2026-12-27 on two sessions, no shape gives better
+    traces than another (within 1% in level, frame noise, and coupling of F to Fneu), so this is the definition that
+    makes the most sense, not a measured gain.
+
+    grown_neuropil_masks(ypixs, xpixs, cell_pix, ..., shape=, column_strip=, x_per_y=)   the masks, same output as suite2p's
+    use_in_suite2p(shape=, column_strip=, x_per_y=)             make suite2p call it for circular_neuropil = True
 """
 import numpy as np
 from scipy.ndimage import distance_transform_cdt, distance_transform_edt
 
 EXTEND_BY = 5        # pixels added per round: hard-coded in suite2p.extraction.masks.create_neuropil_masks
 MAX_ROUNDS = 100     # suite2p stops growing after this many rounds, however few pixels the mask holds
-SHAPES = ('diamond', 'disc')   # 'diamond' = suite2p's circular_neuropil = True; 'rectangle' is suite2p's own default code
+# 'diamond' = suite2p's circular_neuropil = True; 'rectangle' is suite2p's own default code and is not built here
+SHAPES = ('diamond', 'disc', 'circle')
+DEFAULT_SHAPE = 'circle'       # for NEW extractions (DH, 2026-12-29). One line to change it back: 'diamond'.
 BUILDERS = {'diamond': 'neuropil_masks.grown_neuropil_masks (city-block distance transform; same pixels as suite2p '
                        'circular_neuropil=True)',
             'disc': 'neuropil_masks.grown_neuropil_masks (Euclidean distance transform: a true disc around the ROI; NOT a '
                     'suite2p option)',
+            'circle': 'neuropil_masks.grown_neuropil_masks (one circle about the ROI center of mass, minus the ROI and its '
+                      'inner ring; NOT a suite2p option)',
             'rectangle': 'suite2p (rectangle)'}
-BUILDER = BUILDERS['diamond']
+BUILDER = BUILDERS[DEFAULT_SHAPE]
+
+
+def circle_neuropil_mask(ypix, xpix, ok, inner, min_pixels, x_per_y=1.0):
+    """The 'circle' shape for one ROI: (rows, columns) of the usable pixels inside one circle about the ROI's center
+    of mass, without the ROI and the ring of ``inner`` around its outline. ``ok``: (Ly, Lx) bool, the pixels a mask
+    may use. ``x_per_y``: x pixel size over y pixel size; distances are in units of the y pixel. See the module
+    header for the rule."""
+    Ly, Lx = ok.shape
+    cy, cx = float(ypix.mean()), float(xpix.mean())
+    start = float(np.hypot(ypix - cy, (xpix - cx) * x_per_y).max()) + inner       # just holds the ROI and its inner ring
+    rounds = 4                                                                    # enough for most ROIs: a small window
+    while True:
+        reach = start + rounds * EXTEND_BY                                        # the window holds every circle up to here
+        y0, y1 = max(0, int(np.floor(cy - reach))), min(Ly, int(np.ceil(cy + reach)) + 1)
+        x0, x1 = max(0, int(np.floor(cx - reach / x_per_y))), min(Lx, int(np.ceil(cx + reach / x_per_y)) + 1)
+        roi = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+        roi[ypix - y0, xpix - x0] = True
+        from_centre = np.hypot((np.arange(y0, y1) - cy)[:, None], ((np.arange(x0, x1) - cx) * x_per_y)[None, :])
+        # outside the ROI and its inner ring (straight-line distance to the outline, in the same units)
+        free = ok[y0:y1, x0:x1] & (distance_transform_edt(~roi, sampling=(1.0, x_per_y)) > inner)
+        dist = np.sort(from_centre[free])
+        # A window that is the whole frame holds every pixel there is, so all 100 rounds can be counted in it.
+        whole_frame = y0 == 0 and x0 == 0 and y1 == Ly and x1 == Lx
+        radius, found = start, False
+        for k in range(1, (MAX_ROUNDS if whole_frame else min(rounds, MAX_ROUNDS)) + 1):
+            radius = start + k * EXTEND_BY
+            if np.searchsorted(dist, radius, side='right') > min_pixels:
+                found = True
+                break
+        if found or rounds >= MAX_ROUNDS or whole_frame:
+            rows, cols = np.nonzero(free & (from_centre <= radius))
+            return rows + y0, cols + x0
+        rounds = min(MAX_ROUNDS, 2 * rounds)                                      # the window was too small
 
 
 def grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius=2, min_neuropil_pixels=350, shape='diamond',
-                         column_strip=None):
+                         column_strip=None, x_per_y=1.0):
     """Neuropil masks grown evenly around every ROI, from one distance transform per ROI.
 
     ypixs, xpixs : per ROI, the rows and columns of its pixels
     cell_pix     : (Ly, Lx), nonzero where a pixel belongs to a detected cell (suite2p's create_cell_pix); those pixels
                    are never part of a neuropil mask
-    shape        : 'diamond' = distance along rows and columns, exactly suite2p's ``circular_neuropil = True``;
-                   'disc' = straight-line distance, a true round surround (see the module header)
+    shape        : 'diamond' = distance along rows and columns from the ROI's outline, exactly suite2p's
+                   ``circular_neuropil = True``; 'disc' = straight-line distance from the outline; 'circle' = one
+                   circle about the ROI's center of mass (see the module header for each)
     column_strip : None, or the strip of every column of the plane (length Lx, ``mroi_geometry.column_strip``). Then a
                    mask uses only pixels of the strip under the ROI's mean column (see the module header)
+    x_per_y      : x pixel size divided by y pixel size, for movies whose pixels are not square. Used by 'circle'
+                   only (see the module header)
     Returns a list with one array per ROI: the mask's pixels as flat indices (row * Lx + column), ascending, as
     suite2p.extraction.masks.create_neuropil_masks returns them (for 'diamond' without ``column_strip``, the same
     pixels as its circular=True).
@@ -128,7 +198,23 @@ def grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius=2, min_ne
             raise ValueError('column_strip must name the strip of each of the %d columns, got shape %s' % (Lx, column_strip.shape))
     usable = cell_pix < 0.5
     inner, min_pixels = int(inner_neuropil_radius), int(min_neuropil_pixels)
+    x_per_y = float(x_per_y)
+    if not x_per_y > 0:
+        raise ValueError('x_per_y must be positive, got %r' % (x_per_y,))
     masks = []
+    if shape == 'circle':
+        for ypix, xpix in zip(ypixs, xpixs):
+            ypix, xpix = np.asarray(ypix, dtype=np.int64), np.asarray(xpix, dtype=np.int64)
+            if ypix.size == 0:                                    # an ROI without pixels has no surround
+                masks.append(np.zeros(0, dtype=np.int64))
+                continue
+            ok = usable
+            if column_strip is not None:
+                # only pixels scanned in the ROI's own strip count and can be taken
+                ok = usable & (column_strip == column_strip[int(np.rint(xpix.mean()))])[None, :]
+            rows, cols = circle_neuropil_mask(ypix, xpix, ok, inner, min_pixels, x_per_y)
+            masks.append(np.sort(np.ravel_multi_index((rows, cols), (Ly, Lx))))
+        return masks
     for ypix, xpix in zip(ypixs, xpixs):
         ypix, xpix = np.asarray(ypix, dtype=np.int64), np.asarray(xpix, dtype=np.int64)
         if ypix.size == 0:                                        # an ROI without pixels has no surround
@@ -183,9 +269,10 @@ def circular_setting(shape):
     return shape != 'rectangle'
 
 
-def use_in_suite2p(shape='diamond', column_strip=None):
+def use_in_suite2p(shape=DEFAULT_SHAPE, column_strip=None, x_per_y=1.0):
     """Make suite2p build its ``circular_neuropil = True`` masks with :func:`grown_neuropil_masks`, in this shape
-    and, with ``column_strip``, inside each ROI's own strip.
+    and, with ``column_strip``, inside each ROI's own strip. ``x_per_y``: x pixel size over y pixel size, for a
+    movie whose pixels are not square (used by the 'circle' shape).
 
     suite2p.extraction.masks.create_masks looks its mask builder up by name when it runs, so replacing that name is
     enough for the whole pipeline (suite2p 0.14.x and 1.x alike). Only the circular branch is replaced: with
@@ -201,16 +288,18 @@ def use_in_suite2p(shape='diamond', column_strip=None):
     import suite2p.extraction.masks as s2p_masks
     stock = s2p_masks.create_neuropil_masks
     if getattr(stock, 'stock', None) is not None:                # already replaced: only shape and strips may change
-        stock.shape, stock.column_strip = shape, column_strip
+        stock.shape, stock.column_strip, stock.x_per_y = shape, column_strip, float(x_per_y)
         return stock
 
     def create_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius=2, min_neuropil_pixels=350, circular=False):
         if not circular:
             return stock(ypixs, xpixs, cell_pix, inner_neuropil_radius, min_neuropil_pixels, circular=False)
         return grown_neuropil_masks(ypixs, xpixs, cell_pix, inner_neuropil_radius, min_neuropil_pixels,
-                                    shape=create_neuropil_masks.shape, column_strip=create_neuropil_masks.column_strip)
+                                    shape=create_neuropil_masks.shape, column_strip=create_neuropil_masks.column_strip,
+                                    x_per_y=create_neuropil_masks.x_per_y)
 
     create_neuropil_masks.shape, create_neuropil_masks.column_strip = shape, column_strip
+    create_neuropil_masks.x_per_y = float(x_per_y)
     create_neuropil_masks.stock = stock                          # suite2p's own function, for tests and comparisons
     create_neuropil_masks.__doc__ = stock.__doc__
     s2p_masks.create_neuropil_masks = create_neuropil_masks
