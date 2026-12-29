@@ -48,7 +48,14 @@ parser.add_argument(
 parser.add_argument('--anatomical-only', type=int, default=None,
                     help='cellpose mode: 0=functional, 1=max/mean, 2=mean_img, 3=mean_img_enhanced, 4=max_proj. [default: 3]')
 parser.add_argument('--diameter', type=float, default=None,
-                    help='cellpose cell diameter (px); default = metadata neuron diameter - 1. 0 = cellpose auto.')
+                    help='cellpose cell diameter (px); default = metadata neuron diameter - 1. 0 = cellpose auto. In a '
+                         'movie whose pixels are not square this is the diameter along y (see --diameter-x).')
+parser.add_argument('--diameter-x', type=float, default=None,
+                    help='cell diameter along x (px), for a movie whose pixels are not square: an --undistort movie made '
+                         'with --canvas_pixel_um. suite2p then takes the diameter as a (y, x) pair and stretches the '
+                         'image along y by their ratio before cellpose sees it. [default: --diameter times the y pixel '
+                         'size over the x pixel size, read from the movie\'s *_stitch.json; equal to --diameter when the '
+                         'pixels are square]')
 parser.add_argument('--cellprob', type=float, default=None,
                     help='cellpose cellprob_threshold, -6 (most permissive) .. 6. [default: -3.5; v9 uses -6]')
 parser.add_argument('--flow', type=float, default=None,
@@ -70,16 +77,19 @@ parser.add_argument('--batch-size', type=int, default=None,
                          'reference, so this sets the memory needed and not the result. Lower it when a large field '
                          'does not fit: memory grows with pixels per frame times this number. '
                          '[default: 2000 above 2000 frames, 1000 above 1000, otherwise the whole recording]')
-parser.add_argument('--neuropil-shape', type=str, default='diamond', choices=['rectangle', 'diamond', 'disc'],
-                    help="shape of the neuropil mask around every ROI. 'diamond' = suite2p's own \"circular\" mask (grown "
-                         "along rows and columns), built fast; 'disc' = a true round surround (straight-line distance), "
-                         "NOT reproducible with stock suite2p; 'rectangle' = suite2p's default, as in every extraction "
-                         "made before 2026-12-27. See neuropil_masks.py. [default: diamond]")
+parser.add_argument('--neuropil-shape', type=str, default=neuropil_masks.DEFAULT_SHAPE,
+                    choices=['rectangle', 'diamond', 'disc', 'circle'],
+                    help="shape of the neuropil mask around every ROI. 'circle' = every pixel inside one circle about "
+                         "the ROI's center of mass, minus the ROI and a ring around it; 'diamond' = suite2p's own "
+                         "\"circular\" mask (grown from the ROI's outline along rows and columns), built fast; 'disc' = "
+                         "grown from the outline in a straight line; 'rectangle' = suite2p's default, as in every "
+                         "extraction made before 2026-12-27. 'circle' and 'disc' are NOT reproducible with stock "
+                         "suite2p. See neuropil_masks.py. [default: {}]".format(neuropil_masks.DEFAULT_SHAPE))
 parser.add_argument('--neuropil-own-strip', action='store_true',
                     help='keep every neuropil mask inside the scan strip of its ROI, so that it never averages pixels '
                          'scanned 31 to 43 ms before or after the ROI (2pRAM strips). Removes the sign flip of pair '
                          'correlations at the seams of 3 um/px sessions; not a suite2p option; needs an HDF5 movie '
-                         'and a diamond or disc shape. See neuropil_masks.py. [default: off]')
+                         'and any shape but the rectangle. See neuropil_masks.py. [default: off]')
 parser.add_argument('--indicator', type=str, default='jGCaMP8s',
                     help="indicator for the tau lookup, e.g. 'jGCaMP8s', 'ribo-jGCaMP8s', 'soma-jGCaMP8s'. [default: jGCaMP8s]")
 parser.add_argument('--tag', type=str, default='', help='extra suffix appended to save_folder (e.g. a sweep label).')
@@ -122,6 +132,23 @@ else:
 # instant); sessionio.load_metadata falls back to parsing the raw ScanImage TIFF only if no pickle exists (that
 # parse scans the whole multi-GB file and takes minutes).
 md = sessionio.load_metadata(source_path)
+
+# Pixels of the movie: square unless it is an --undistort movie made with --canvas_pixel_um, which is finer along x
+# than along y. Its *_stitch.json (written by reshape_mrois_to_planes.py next to the movie) holds both pixel sizes.
+# pixel_x_per_y = x pixel size / y pixel size. It sets the cell diameter along x, the number of pixels a neuropil mask
+# must hold (the same area of tissue as with square pixels), and the shape of the 'circle' neuropil mask.
+pixel_x_per_y = 1.0
+stitch_json = os.path.splitext(source_preproc)[0] + '_stitch.json'
+if os.path.isfile(stitch_json):
+    import json
+    with open(stitch_json) as stitch_file:
+        stitch = json.load(stitch_file)
+    if stitch.get('pixel_um') and stitch.get('row_um'):
+        pixel_x_per_y = float(stitch['pixel_um']) / float(stitch['row_um'])
+        if abs(pixel_x_per_y - 1.0) < 1e-6:
+            pixel_x_per_y = 1.0
+        else:
+            print('Movie pixels are {:g} um along x and {:g} um along y.'.format(stitch['pixel_um'], stitch['row_um']))
 
 # Initialize options without suite2p defaults.
 ops = dict()
@@ -238,6 +265,12 @@ if ops['anatomical_only'] > 0:
     ops['flow_threshold'] = 1.5  # Maximum error of flows for each mask. Increase for more ROIs, decrease for fewer.
     if opts.diameter is not None:
         ops['diameter'] = int_if_integral(opts.diameter)
+    if ops['diameter'] and (opts.diameter_x is not None or pixel_x_per_y != 1.0):
+        # Pixels that are not square: suite2p takes the diameter as a (y, x) pair and resizes the image along y by
+        # x / y before cellpose, so that a round cell is round again there (suite2p/detection/anatomical.py).
+        diameter_x = opts.diameter_x if opts.diameter_x is not None else ops['diameter'] / pixel_x_per_y
+        ops['diameter'] = [ops['diameter'], int_if_integral(diameter_x)]
+        print('Pixels are not square: cell diameter {} px along y, {} px along x.'.format(*ops['diameter']))
     if opts.cellprob is not None:
         ops['cellprob_threshold'] = opts.cellprob
     if opts.flow is not None:
@@ -283,6 +316,10 @@ ops['neuropil_extract'] = True
 ops['allow_overlap'] = False  # Extract fluorescence signal from overlapping regions of ROIs.
 ops['inner_neuropil_radius'] = 2  # Number of pixels to keep between ROI and neuropil donut. Default '2'.
 ops['min_neuropil_pixels'] = 350  # Minimum number (px) used to compute neuropil.
+if pixel_x_per_y != 1.0:
+    # Pixels finer along x than along y: more of them for the same area of tissue as 350 square pixels.
+    ops['min_neuropil_pixels'] = int(round(350 / pixel_x_per_y))
+ops['pixel_x_per_y'] = pixel_x_per_y  # Not a suite2p setting: a record of the movie's pixel shape (1 = square).
 ops['lam_percentile'] = 50.0  # Percentile of neuropil area to ignore when excluding cell ROIs. Default '50.0'.
 # Shape of the neuropil mask (DH, 2026-12-27). suite2p's default ('False') grows the mask as the ROI's bounding
 # RECTANGLE, only because that is quick to compute: the rectangle's corners sample neuropil farther from the cell than
@@ -293,6 +330,10 @@ ops['lam_percentile'] = 50.0  # Percentile of neuropil area to ignore when exclu
 # date used the rectangle: --neuropil-shape rectangle brings it back (suite2p's own code then runs unchanged).
 # --neuropil-shape disc gives a true round surround instead (straight-line distance). That one is NOT a suite2p
 # option: it also runs with circular_neuropil = True, so only the two records below tell it from the diamond.
+# DEFAULT SINCE 2026-12-29 (DH): 'circle', every pixel inside one circle about the ROI's center of mass, minus the ROI
+# and the ring around it. It does not copy the ROI's outline, which on a cut-and-butt 2pRAM plane is itself distorted
+# by the resonant scan. Not a suite2p option either (same two records); neuropil_masks.DEFAULT_SHAPE is the one line
+# to change, and --neuropil-shape diamond gives the stock-suite2p-reproducible mask back for one run.
 ops['circular_neuropil'] = neuropil_masks.circular_setting(opts.neuropil_shape)
 # Not suite2p settings: records in ops.npy of the shape asked for and of the code that built the masks.
 ops['neuropil_shape'] = opts.neuropil_shape
@@ -304,8 +345,8 @@ ops['neuropil_own_strip'] = bool(opts.neuropil_own_strip)
 neuropil_column_strip = None
 if opts.neuropil_own_strip:
     if opts.neuropil_shape == 'rectangle':
-        raise argparse.ArgumentTypeError('--neuropil-own-strip needs --neuropil-shape diamond or disc: the rectangle '
-                                         'is built by suite2p itself.')
+        raise argparse.ArgumentTypeError('--neuropil-own-strip needs --neuropil-shape circle, diamond or disc: the '
+                                         'rectangle is built by suite2p itself.')
     if ppext not in ('.h5', '.hdf5'):
         raise argparse.ArgumentTypeError('--neuropil-own-strip needs an HDF5 movie (to read the plane width).')
     import h5py
@@ -341,7 +382,9 @@ if ops['roidetect'] and ops['anatomical_only'] <= 0 and ops['spatial_scale'] != 
 elif ops['anatomical_only'] > 0:
     # {:g} keeps the historical folder names (14 -> '14px', -3.5 -> 'pt-3p5', 1.5 -> 'ft1p5') while giving clean
     # names for sweep values passed as floats (-6.0 -> 'pt-6', 0.0 -> 'ft0').
-    if ops['diameter'] > 0:
+    if isinstance(ops['diameter'], list):
+        d_str = '{:g}x{:g}px'.format(*ops['diameter'])  # (y, x) pair for pixels that are not square
+    elif ops['diameter'] > 0:
         d_str = '{:g}px'.format(ops['diameter'])
     else:
         d_str = '0'
@@ -360,7 +403,7 @@ runops = {**s2pops, **ops}
 # (same masks for 'diamond', a true disc for 'disc'; see ops['circular_neuropil'] above). The rectangle branch is left
 # to suite2p.
 if opts.neuropil_shape != 'rectangle':
-    neuropil_masks.use_in_suite2p(opts.neuropil_shape, column_strip=neuropil_column_strip)
+    neuropil_masks.use_in_suite2p(opts.neuropil_shape, column_strip=neuropil_column_strip, x_per_y=pixel_x_per_y)
 ops_out = None  # stays None if run_s2p raises; the ops_in files below are still written for provenance
 try:
     ops_out = suite2p.run_s2p(ops=runops, db=db)

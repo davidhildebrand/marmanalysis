@@ -68,7 +68,12 @@ def roi_positions_um(session_path, s2p, md, roi_positions=None, overlaps_um=None
     if mode not in ROI_POSITIONS:
         raise ValueError('roi_positions must be one of %s, got %r' % (ROI_POSITIONS, mode))
     res = md['fov']['resolution_umpx']
-    if mode == 'nominal':
+    # An --undistort movie is the exception to "nominal": its columns ARE evenly spaced, at the pixel size its stitch
+    # wrote down (reshape_mrois_to_planes.py --canvas_pixel_um; by default the y pixel size), which need not be the
+    # nominal pixel size of the metadata. Its positions are therefore always column x its own pixel size, in either
+    # mode. This does not make 'corrected' the default for cut-and-butt planes: those are untouched.
+    undistorted = '_preprocd_undist_' in (sessionio.extraction_source(s2p['ops']) or '')
+    if mode == 'nominal' and not undistorted:
         return calculate_roi_centroids_um(s2p['ROIs'], res), {'mode': mode}
     import mroi_geometry
     geometry = mroi_geometry.plane_geometry(session_path, s2p['ops'], overlaps_um=overlaps_um, md=md, layout=layout)

@@ -77,6 +77,22 @@ def pixel_sizes(n_px, fill_fraction_temporal, width=2.0):
     return np.diff(pixel_positions(n_px, fill_fraction_temporal, width, edges=True))
 
 
+def fill_fraction_from_pixel_count(n_px, sample_rate, scanner_frequency, pixel_bin_factor=1):
+    """The temporal fill fraction that a line of ``n_px`` pixels implies, with no header value for it: (low, high).
+
+    With uniform sampling ScanImage takes one pixel per ``pixel_bin_factor`` samples for as long as the fill fraction
+    of a sweep lasts, and a sweep (one line) lasts half a period of the resonant mirror. So the number of pixels in a
+    line is the whole number of sample groups that fit: n_px = floor(fill fraction x line time x sample rate / bin),
+    and the fill fraction lies between n_px and n_px + 1 over the number of sample groups in one line time.
+    Checked 2026-12-29 against the header value of two recordings: 0.7210 to 0.7260 for the 146 pixels of
+    Cadbury20221016d152643tUTC (header 0.722) and 0.7161 to 0.7210 for the 145 pixels of Curly20231103d162355tUTC
+    (header 0.718), both at 4.8709 MHz and 12,027.4 Hz, which is 202.49 samples per line.
+    A check of the header at ANY pixel size (the texture ruler, measure_fill_fraction, fails at 3 um pixels), and a
+    way to get the fill fraction where a metadata file does not hold it."""
+    per_line = float(sample_rate) / (2.0 * float(scanner_frequency)) / float(pixel_bin_factor)
+    return n_px / per_line, (n_px + 1) / per_line
+
+
 def resampling_matrix(n_px, fill_fraction_temporal, n_out=None, oversample=8, shift=0.0):
     """Sparse (n_out, n_px) matrix R that undistorts a line: ``line_out = R @ line_raw``. The raw line is linearly
     interpolated at ``oversample`` evenly spaced points per output pixel and those are averaged, so the fast-scan
@@ -170,7 +186,8 @@ def read_strips(session, n_frames=300, chunk=4, seed=0):
     rows = scan_settings(session)['rows']
     with ScanImageTiffReader(raw_file(session)) as reader:
         total = reader.shape()[0]
-        starts = np.sort(np.random.default_rng(seed).choice(total - chunk, max(1, n_frames // chunk), replace=False))
+        n_runs = min(max(1, n_frames // chunk), max(1, total - chunk))        # a short recording has fewer to offer
+        starts = np.sort(np.random.default_rng(seed).choice(total - chunk, n_runs, replace=False))
         frames = np.concatenate([reader.data(beg=int(s), end=int(s) + chunk) for s in starts]).astype(np.float32)
     return np.stack([frames[:, y0:y1] for y0, y1 in rows], axis=1)
 
@@ -401,7 +418,8 @@ def dark_level(session, n_frames=300, seed=0, statistic='mean', chunk=4):
         return 0.0
     with ScanImageTiffReader(raw_file(session)) as reader:
         total = reader.shape()[0]
-        starts = np.sort(np.random.default_rng(seed).choice(total - chunk, max(1, n_frames // chunk), replace=False))
+        n_runs = min(max(1, n_frames // chunk), max(1, total - chunk))
+        starts = np.sort(np.random.default_rng(seed).choice(total - chunk, n_runs, replace=False))
         levels = [additive_level(reader.data(beg=int(b_), end=int(b_) + chunk).astype(np.float32), gaps, statistic)
                   for b_ in starts]
     return float(np.mean(np.concatenate(levels)))
@@ -625,8 +643,10 @@ def save_flyback_level(path, level):
     return path
 
 
-RAMP_MODES = ('select', 'correct', 'none')
+RAMP_MODES = ('select', 'lines', 'drop', 'correct', 'none')
 SELECT_POWER = 8          # 'select': a copy counts in proportion to its brightness to this power (0.5 -> 0.4%)
+SELECTING = ('select', 'lines', 'drop')   # the modes that combine the two copies of an overlap the way 'select' does
+RAMP_THRESHOLD = 0.9      # 'lines' and 'drop': a stitched line is "dimmed" where it kept less than this share of full brightness
 
 
 def ramp_mode(ramp):
@@ -812,7 +832,7 @@ def strip_to_canvas_matrix(n_px, fill_fraction_temporal, width, left_edge, n_can
 
 
 def stitch_plan(n_px, fill_fraction_temporal, width, overlaps, pixel, mode='crossfade', row_offsets=None,
-                line_offset=0.0, gain=None, dark=0.0, ramp='select'):
+                line_offset=0.0, gain=None, dark=0.0, ramp='select', ramp_threshold=RAMP_THRESHOLD):
     """Everything needed to turn raw strips into one evenly sampled plane.
 
     ``overlaps``: overlap between each pair of neighbours, in the units of ``width`` (negative = a gap), e.g. from
@@ -825,12 +845,24 @@ def stitch_plan(n_px, fill_fraction_temporal, width, overlaps, pixel, mode='cros
                  is possible because the two strips ramp on opposite line parities. Where only a ramped copy exists
                  (the outer edges of the field of view, or strips that do not overlap) the dimming stays in the data.
                  The output is a weighted average of raw values with fixed weights, and does not depend on ``dark``.
+      'lines'    'select', and then the dimmed samples that are LEFT are dropped and replaced (DH, 2026-12-29). A
+                 sweep starts dim on one line parity only, so wherever a line is dimmed the line above and the line
+                 below it were scanned at full brightness over the same columns. A stitched pixel that kept less than
+                 ``ramp_threshold`` of full brightness takes the mean of those two neighbours (of one, at the top and
+                 bottom row). No value is rescaled and no tissue is lost; the price is that the dimmed columns have
+                 half the resolution along y, and a filled pixel shares its noise with its neighbours. This is the
+                 mode for strips that only touch, where 'select' finds no second copy to take (every session from
+                 2023-05 on), and it also repairs the outer edges of the field.
+      'drop'     'select', and then every canvas COLUMN that still holds a dimmed line is emptied (NaN: the caller
+                 fills it). The strictest reading of "do not use the dimmed samples": nothing is interpolated, but
+                 the tissue under those columns is gone from the movie (about 20 um on each side of a seam between
+                 strips that only touch). For tests of what the ramp does, not for routine use.
       'correct'  flat-field every frame: the light summed across strips is divided by the gain collected, so a single
                  strip is divided by its gain and, in an overlap, the dim copy counts for less (with mode 'average'
                  the photon-optimal combination). Brightness is right everywhere, at the price of dividing functional
                  data by a measured gain: see ramp_checks for what that assumes.
       'none'     the gain is ignored: copies are blended by geometry alone and the ramp stays wherever it was.
-    Without a gain all three are the same.
+    Without a gain all of them are the same.
     Returns a dict with the canvas size, each strip's left edge, weights, row shift, and its two sampling matrices
     (even and odd lines)."""
     overlaps = np.atleast_1d(np.asarray(overlaps, float))
@@ -851,7 +883,8 @@ def stitch_plan(n_px, fill_fraction_temporal, width, overlaps, pixel, mode='cros
     return {'n_canvas': n_canvas, 'pixel': float(pixel), 'width': float(width), 'left_edges': left_edges, 'overlaps': overlaps,
             'weights': weights, 'row_shift': row_shift, 'matrices': mats, 'mode': mode,
             'fill_fraction_temporal': fill_fraction_temporal, 'n_px': n_px, 'line_offset': float(line_offset),
-            'gain': gain, 'dark': float(dark), 'ramp': ramp, 'cover': cover, 'prefer': prefer}
+            'gain': gain, 'dark': float(dark), 'ramp': ramp, 'ramp_threshold': float(ramp_threshold), 'cover': cover,
+            'prefer': prefer}
 
 
 def shift_rows(image, offset):
@@ -885,7 +918,7 @@ def strip_on_canvas(strip, plan, i, weighted=True):
         if not weighted:
             own = R @ plan['gain'][parity]
             res = res / np.where(own > 1e-6, own, 1.0) + plan['dark']
-        elif plan['ramp'] == 'select':
+        elif plan['ramp'] in SELECTING:
             res = res * plan['prefer'][i][parity]
         out[..., parity::2, :] = res
     return shift_rows(out, plan['row_shift'][i])
@@ -894,8 +927,9 @@ def strip_on_canvas(strip, plan, i, weighted=True):
 def gain_collected(plan, rows):
     """What the summed contributions have to be divided by at every canvas pixel, (rows, n_canvas), moved by each
     strip's row shift exactly as its light is. Ramp 'correct': the gain collected (each strip's weight times its even-
-    or odd-line brightness), so the result is brightness-corrected. Ramp 'select' and 'none': the weight collected, so
-    the result is a plain weighted average of raw values. Cached in the plan."""
+    or odd-line brightness), so the result is brightness-corrected. Ramp 'select' (and 'lines' and 'drop', which
+    stitch the same way first) and 'none': the weight collected, so the result is a plain weighted average of raw
+    values. Cached in the plan."""
     key = ('gain_collected', rows)
     if key not in plan:
         total = np.zeros((rows, plan['n_canvas']), np.float32)
@@ -903,7 +937,7 @@ def gain_collected(plan, rows):
             own = np.empty((rows, plan['n_canvas']), np.float32)
             if plan['ramp'] == 'correct':
                 own[0::2], own[1::2] = r_even @ plan['gain'][0], r_odd @ plan['gain'][1]
-            elif plan['ramp'] == 'select':
+            elif plan['ramp'] in SELECTING:
                 own[0::2], own[1::2] = (plan['cover'][i][0] * plan['prefer'][i][0],
                                         plan['cover'][i][1] * plan['prefer'][i][1])
             else:
@@ -913,13 +947,55 @@ def gain_collected(plan, rows):
     return plan[key]
 
 
+def dimmed_lines(plan, rows):
+    """Where the stitched plane still holds dimmed start-of-sweep samples, for ramp 'lines' and 'drop'. A dict:
+      dim      (rows, n_canvas) bool: the pixel kept less than ``plan['ramp_threshold']`` of full brightness
+      up, down (rows, n_canvas) bool: it is dimmed AND the line above / below it at the same column is not, so that
+               neighbour can stand in for it
+      columns  (n_canvas,) bool: the column holds a dimmed pixel on some line
+    The pattern depends on the line parity and on each strip's row shift only, so it is the same for every frame.
+    Cached in the plan."""
+    key = ('dimmed_lines', rows)
+    if key not in plan:
+        dim = ramp_left_in(plan, rows, after_fill=False) < plan['ramp_threshold']
+        up, down = np.zeros_like(dim), np.zeros_like(dim)
+        up[1:] = dim[1:] & ~dim[:-1]
+        down[:-1] = dim[:-1] & ~dim[1:]
+        plan[key] = {'dim': dim, 'up': up, 'down': down, 'columns': dim.any(0)}
+    return plan[key]
+
+
+def drop_dimmed(plane, plan):
+    """Ramp 'lines' and 'drop', applied to a stitched plane (..., rows, n_canvas), which is changed in place and
+    returned. 'lines': every dimmed pixel takes the mean of the full-brightness pixels directly above and below it
+    (one of them where only one exists; a dimmed pixel with no such neighbour is left as it is). 'drop': every column
+    that holds a dimmed pixel becomes NaN. Only the dimmed columns are touched, so the cost is small."""
+    d = dimmed_lines(plan, plane.shape[-2])
+    cols = np.flatnonzero(d['columns'])
+    if not len(cols):
+        return plane
+    if plan['ramp'] == 'drop':
+        plane[..., cols] = np.nan
+        return plane
+    sub = plane[..., cols]                                                # a copy of the dimmed columns only
+    up, down = d['up'][:, cols].astype(np.float32), d['down'][:, cols].astype(np.float32)
+    above = np.concatenate([sub[..., :1, :], sub[..., :-1, :]], axis=-2)  # the line above, at every row
+    below = np.concatenate([sub[..., 1:, :], sub[..., -1:, :]], axis=-2)
+    n = up + down
+    plane[..., cols] = np.where(n > 0, (above * up + below * down) / np.maximum(n, 1.0), sub)
+    return plane
+
+
 def stitch(strips, plan):
     """Raw strips (..., n_strips, rows, n_px) -> one plane (..., rows, n_canvas), following ``plan``."""
     out = None
     for i in range(strips.shape[-3]):
         part = strip_on_canvas(strips[..., i, :, :], plan, i)
         out = part if out is None else out + part
-    return out / gain_collected(plan, strips.shape[-2]) + plan['dark']
+    out = out / gain_collected(plan, strips.shape[-2]) + plan['dark']
+    if plan['ramp'] in ('lines', 'drop'):
+        out = drop_dimmed(out, plan)
+    return out
 
 
 def overlap_agreement(mean_strips, plan, sigma=10.0):
@@ -1033,19 +1109,221 @@ def refine_seams(mean_strips, fill_fraction_temporal, width, pixel, overlaps, ro
     return overlaps, row_offsets, best_r
 
 
+def frame_halves(frames):
+    """The mean of the even-numbered and of the odd-numbered frames of ``frames`` (n, ...): two pictures of the same
+    tissue whose noise is independent, (2, ...). What fit_seams_falloff needs."""
+    frames = np.asarray(frames)
+    return np.stack([frames[0::2].mean(0, dtype=np.float64), frames[1::2].mean(0, dtype=np.float64)])
+
+
+def measure_fill_fraction(session, n_frames=400, seed=0, strips=None):
+    """The temporal fill fraction MEASURED from the data, with no header value: the one whose sinusoid has the shape
+    of the pixel-size profile that the tissue's own texture shows across the strips (pixel_size_profile, a ruler
+    that needs no model; fit_fill_fraction). ``strips``: raw frames split into strips (read_strips), read here when
+    not given. Returns a dict: ``fill_fraction``, the header's value (``header``), and the misfit at both.
+
+    How far to trust it (mROI_undistort_stitch_study.md, "Is the model right?"). At 1 um pixels it recovers the
+    header's value on its own (0.72 measured, 0.722 in the header of Cadbury20221016d152643tUTC). At 3 um pixels a
+    cell is only four pixels wide and the ruler is at its limit: it reads shallow (0.65 against 0.718 on
+    Curly20231103d162355tUTC). So this is a CHECK of the header at fine pixels, and no substitute for it at coarse
+    ones. The raw file's header holds the value in every recording checked so far."""
+    s = scan_settings(session)
+    w, h = int(s['strip_px'][0]), int(s['strip_px'][1])
+    yres = float(s['resolution_umpx'][1])
+    strips = read_strips(session, n_frames, seed=seed) if strips is None else strips
+    cell_px = max(4, int(round(12.0 / yres)))                         # a cell body is about 12 um
+    lags = tuple(sorted({max(2, int(round(cell_px * q))) for q in (0.5, 0.75, 1.0, 1.5)}))
+    profile, _ = pixel_size_profile(strips, yres, sigma=max(8.0, 2.5 * cell_px), lags=lags,
+                                    dmax=int(min(h // 4, max(16, 4 * cell_px))))
+    coarse, grid, res = fit_fill_fraction(profile, w)
+    fine_grid = np.clip(np.arange(coarse - 0.02, coarse + 0.0201, 0.002), 0.0, 0.98)
+    best, _, fine_res = fit_fill_fraction(profile, w, fine_grid)
+    header = float(s['fill_fraction_temporal'])
+    return {'fill_fraction': float(best), 'header': header, 'misfit': float(fine_res.min()),
+            'misfit_at_header': float(fit_fill_fraction(profile, w, np.array([header]))[2][0]),
+            'n_frames': int(strips.shape[0]), 'grid': grid, 'residual': res}
+
+
+def fit_seams_falloff(halves, fill_fraction_temporal, width, yres, gain=None, dark=0.0, reach=30.0, span=15.0,
+                      step=0.05, max_dy=0, min_reliability=0.3, n_parts=4):
+    """Where neighbouring strips sit relative to each other, for strips that ONLY TOUCH (or leave a gap), from how
+    fast the tissue's texture loses its similarity with distance (built 2026-12-29).
+
+    Why another method. seam_fit looks for columns of the two strips that image the SAME tissue. Strips that touch
+    share no column, so it has nothing to match, and every session from 2023-05 on (strips edge to edge in the
+    header) was stitched with the header's value, an overlap of 0, unchecked. This method needs no shared column:
+      1. Two columns of ONE strip look alike (their profiles along y correlate) by an amount that falls with the
+         distance between them. That fall-off is measured from pairs of columns inside each strip, next to the seam,
+         whose distance is known from the pixel model: the calibration curve.
+      2. A column on the left of the seam and a column on the right of it are compared the same way. Their
+         similarity, read off the curve, says how far apart they are.
+      3. The seam position is the one overlap (negative: a gap) that makes all those cross-seam pairs fit the curve.
+    Noise would make every pair look farther apart than it is, and the columns of a sweep's dim start are noisier
+    than the rest. So every correlation is taken BETWEEN the two halves of ``halves`` (frame_halves: means of
+    different frames, independent noise) and divided by the columns' own agreement between the halves. That gives
+    the similarity of the tissue itself, whatever the noise of a column.
+
+    ``halves``: (2, n_strips, rows, n_px), means of two disjoint sets of RAW frames. ``gain`` (edge_gain) and
+    ``dark``: the start-of-sweep ramp is divided out line by line, as in fit_seams. ``reach``: how far from the seam
+    columns are used. ``span`` and ``step``: the overlaps tried, from -span to +span. All lengths in the units of
+    ``width``. ``max_dy``: the vertical offsets tried, in rows. 0 by default, which means NO search and no vertical
+    offset: strips that share no tissue give no handle on it. On synthetic strips that touch or leave a gap, with a
+    true offset of 0, a search over -2 to 2 rows came back with -2 to 2 at random (tests/test_mroi_geometry.py), and
+    on Curly20231103d162355tUTC it gave -3 to 8 rows from seam to seam. Where strips do overlap, fit_seams measures
+    the row offset from the shared columns.
+    Returns (overlaps, row_offsets, fits). Each fit holds the overlap, its scatter across ``n_parts`` blocks of rows
+    (``overlap_sd``), the row offset, the largest cross-seam similarity (``peak``; near 1 means the strips do share
+    tissue), the misfit curve, and the calibration curve."""
+    halves = np.asarray(halves, np.float64)
+    n_strips, rows, n_px = halves.shape[1:]
+    gain = np.ones((2, n_px)) if gain is None else np.asarray(gain, float)
+    img = halves - dark
+    img[:, :, 0::2] /= gain[0]
+    img[:, :, 1::2] /= gain[1]
+    cell_px = max(4, int(round(12.0 / yres)))
+    # High-pass ALONG Y ONLY: columns are compared by their profiles along y, and a filter across columns would mix a
+    # column with its neighbours, which is the very thing being measured.
+    img = img - ndimage.gaussian_filter1d(img, max(8.0, 2.5 * cell_px), axis=2, mode='nearest')
+    pos = pixel_positions(n_px, fill_fraction_temporal, width)                   # column centres, strip-centred
+    from_edge = 0.5 * width - np.abs(pos)
+    zone_r = np.flatnonzero((pos > 0) & (from_edge <= reach))                    # next to a strip's right edge
+    zone_l = np.flatnonzero((pos < 0) & (from_edge <= reach))                    # next to a strip's left edge
+    m = int(max_dy)
+
+    def columns(strip, cols, part, dy):
+        """z-scored column profiles of both halves, rows moved by dy: [(rows, len(cols)), (rows, len(cols))]"""
+        out = []
+        for half in (0, 1):
+            x = img[half, strip, part][m + dy:(part.stop - part.start) - m + dy][:, cols]
+            x = x - x.mean(0)
+            sd = x.std(0)
+            out.append(x / np.where(sd > 0, sd, 1.0))
+        return out
+
+    def similarity(a, b):
+        """similarity of the tissue under every column of a and every column of b, noise taken out (NaN where a
+        column does not agree with itself between the halves)"""
+        n = a[0].shape[0]
+        cross = 0.5 * (a[0].T @ b[1] + a[1].T @ b[0]) / n
+        rel_a, rel_b = np.sum(a[0] * a[1], 0) / n, np.sum(b[0] * b[1], 0) / n
+        ok = (rel_a[:, None] > min_reliability) & (rel_b[None, :] > min_reliability)
+        return np.where(ok, cross / np.sqrt(np.clip(rel_a[:, None] * rel_b[None, :], 1e-12, None)), np.nan)
+
+    def fit(i, part, dy):
+        # 1. the calibration curve: pairs inside the left strip's right zone and inside the right strip's left zone
+        d_cal, r_cal = [0.0], [1.0]
+        for strip, cols in ((i, zone_r), (i + 1, zone_l)):
+            c = columns(strip, cols, part, 0)
+            sim = similarity(c, c)
+            iu = np.triu_indices(len(cols), 1)
+            d_cal.extend(np.abs(pos[cols][:, None] - pos[cols][None, :])[iu])
+            r_cal.extend(sim[iu])
+        d_cal, r_cal = np.array(d_cal), np.array(r_cal)
+        keep = np.isfinite(r_cal)
+        d_cal, r_cal = d_cal[keep], r_cal[keep]
+        bin_w = float(np.median(np.abs(np.diff(pos[zone_r]))))                   # one edge pixel wide
+        edges = np.arange(0.5 * bin_w, d_cal.max() + bin_w, bin_w)
+        which = np.digitize(d_cal, edges)
+        centres, values = [0.0], [1.0]
+        for k in range(1, len(edges)):
+            sel = which == k
+            if sel.sum() >= 3:
+                centres.append(float(d_cal[sel].mean()))
+                values.append(float(np.median(r_cal[sel])))
+        centres, values = np.array(centres), np.array(values)
+        last = int(np.argmin(values))                                            # where the similarity bottoms out
+        centres, values = centres[:last + 1], np.minimum.accumulate(values[:last + 1])
+        if len(centres) < 4:
+            return np.nan, np.nan, None, (centres, values)
+        # 2. the cross-seam pairs, and 3. the overlap that puts them on the curve
+        sim = similarity(columns(i, zone_r, part, dy), columns(i + 1, zone_l, part, 0))
+        gap0 = pos[zone_l][None, :] - pos[zone_r][:, None]                       # add the strip spacing for the distance
+        tried = np.arange(-span, span + 0.5 * step, step)
+        ok = np.isfinite(sim)
+        if ok.sum() < 10:
+            return np.nan, np.nan, None, (centres, values)
+        loss = np.array([np.mean((sim[ok] - np.interp(np.abs(width - ov + gap0[ok]), centres, values)) ** 2)
+                         for ov in tried])
+        j = int(np.argmin(loss))
+        best = float(tried[j])
+        if 0 < j < len(tried) - 1:
+            denom = loss[j - 1] - 2 * loss[j] + loss[j + 1]
+            best += float(step * 0.5 * (loss[j - 1] - loss[j + 1]) / denom) if denom > 0 else 0.0
+        return best, float(np.nanmax(sim)), (tried, loss), (centres, values)
+
+    whole = slice(0, rows)
+    overlaps, row_offsets, fits = [], [], []
+    for i in range(n_strips - 1):
+        # the row offset first: the one at which the columns nearest the seam look most alike
+        near_r, near_l = zone_r[-max(3, len(zone_r) // 3):], zone_l[:max(3, len(zone_l) // 3)]
+        score = [np.nanmean(similarity(columns(i, near_r, whole, dy), columns(i + 1, near_l, whole, 0)))
+                 for dy in range(-m, m + 1)]
+        dy = int(np.nanargmax(score)) - m if np.isfinite(score).any() else 0
+        best, peak, curve, calibration = fit(i, whole, dy)
+        parts = [fit(i, slice(k * rows // n_parts, (k + 1) * rows // n_parts), dy)[0] for k in range(n_parts)]
+        overlaps.append(best)
+        row_offsets.append(float(dy))
+        fits.append({'overlap': best, 'overlap_parts': parts, 'overlap_sd': float(np.nanstd(parts)), 'dy': dy,
+                     'peak': peak, 'curve': curve, 'calibration': calibration,
+                     'n_columns': (int(len(zone_r)), int(len(zone_l)))})
+    return np.array(overlaps), np.array(row_offsets), fits
+
+
+def pooled_falloff(fits):
+    """ONE overlap for all seams of a recording from the fits of fit_seams_falloff: the MEDIAN of the seams that
+    could be measured. Every seam of a recording is made by the same sweep of the resonant mirror and the same step
+    of the galvo, so the seams should be equal, and a single seam is not measured well when the strips leave a gap
+    (synthetic strips, tmp/seam_estimators_synthetic.py: one seam scatters by 2.5 to 4 um around a gap of 3 to 6 um,
+    and by 0.5 um around an overlap of 7 to 8 um). A seam whose best value sits at either end of the range tried was
+    not measured (its misfit has no minimum inside the range) and is left out. The median, not the sum of the misfit
+    curves: on Curly20231103d162355tUTC two of six seams have no minimum, and added in they pull the answer from
+    -5.0 to -6.7 um.
+    Returns (overlap, per-seam overlaps), NaN when no seam could be measured."""
+    per_seam = np.array([f['overlap'] for f in fits], float)
+    measured = []
+    for f in fits:
+        if f.get('curve') is None or not np.isfinite(f['overlap']):
+            continue
+        tried = f['curve'][0]
+        step = float(tried[1] - tried[0])
+        if tried[0] + step < f['overlap'] < tried[-1] - step:
+            measured.append(f['overlap'])
+    return (float(np.median(measured)) if measured else float('nan')), per_seam
+
+
 def plan_session(session, mean_strips=None, mode='crossfade', seam='fit', pixel=None, min_agreement=0.7,
-                 on_disagreement='warn', n_frames=300, subpixel=True, ramp='select', dark=None):
-    """The stitch plan for a session. ``seam``: 'fit' measures every seam from the data, 'nominal' takes the header's
-    layout (no overlap), a number is an overlap in um used for every seam. ``subpixel=False`` rounds the measured
-    positions to whole output pixels and rows; otherwise each fitted seam is refined to a fraction of a pixel by
-    maximising the agreement of its two copies (refine_seams). ``ramp``: what the stitched movie does about the
+                 on_disagreement='warn', n_frames=300, subpixel=True, ramp='select', dark=None,
+                 fill_fraction='header', ramp_threshold=RAMP_THRESHOLD, refine=False):
+    """The stitch plan for a session. ``seam``: 'fit' measures every seam from the data by matching the columns the
+    two strips share (already to a fraction of a pixel), 'falloff' measures ONE overlap for all seams from the
+    fall-off of texture similarity with distance, which also works for strips that only touch or leave a gap
+    (fit_seams_falloff and pooled_falloff; reads raw frames from the session), 'nominal' takes the header's layout
+    (no overlap), a number is an overlap in um used for every seam (negative: a gap). ``subpixel=False`` rounds the
+    measured positions to whole output pixels and rows.
+    ``refine``: OFF by default since 2026-12-29. True moves each seam found by 'fit' to where its two copies agree
+    best (refine_seams). That step was the default until then and is BIASED: on synthetic strips with a known overlap
+    of 7 to 8 um it lands 1.6 um too low while the column matching itself is right within 0.3 um
+    (tmp/seam_estimators_synthetic.py), and on Cadbury20221016d152643tUTC it moved the seams from 6.9 to 7.2 um
+    (which the fall-off method and the 12 pixels cut by hand, 7.0 um, both confirm) down to 5.1 to 6.0 um.
+    ``pixel``: the canvas pixel size along x (default:
+    the pixel size along y, so that pixels are square). ``ramp``: what the stitched movie does about the
     start-of-sweep brightness ramp, 'select' (default: never rescale, take the full-brightness copy where there is
-    one), 'correct' (flat-field every frame), or 'none' (see stitch_plan). The ramp is MEASURED in every mode, because
-    the seams cannot be found without it. That measurement only touches the mean image used to place the strips.
+    one), 'lines' or 'drop' (drop the dimmed samples that are left, see stitch_plan; ``ramp_threshold`` says what
+    counts as dimmed), 'correct' (flat-field every frame), or 'none'. The ramp is MEASURED in every mode, because the
+    seams cannot be found without it. That measurement only touches the mean image used to place the strips.
+    ``fill_fraction``: the temporal fill fraction of the sinusoid model. 'header' (default) is the recording's own
+    value, 'measure' takes it from the texture of raw frames (measure_fill_fraction: a check at fine pixels, not
+    reliable at 3 um pixels), a number is used as given.
     Returns (plan, info)."""
     s = scan_settings(session)
     w = int(s['strip_px'][0])
-    width, yres, f_t = float(s['strip_um'][0]), float(s['resolution_umpx'][1]), s['fill_fraction_temporal']
+    width, yres, f_header = float(s['strip_um'][0]), float(s['resolution_umpx'][1]), float(s['fill_fraction_temporal'])
+    if fill_fraction is None or fill_fraction == 'header':
+        f_t, f_source = f_header, 'header'
+    elif fill_fraction == 'measure':
+        f_t, f_source = measure_fill_fraction(session, max(n_frames, 400))['fill_fraction'], 'measured from the texture'
+    else:
+        f_t, f_source = float(fill_fraction), 'given'
     pixel = yres if pixel is None else float(pixel)
     if mean_strips is None:
         mean_strips = read_strips(session, n_frames).mean(0)
@@ -1057,35 +1335,57 @@ def plan_session(session, mean_strips=None, mode='crossfade', seam='fit', pixel=
     fits, trusted = None, None
     if seam == 'fit':
         overlaps, rows, fits, trusted = fit_seams(mean_strips, f_t, width, yres, gain=gain, dark=dark)
+    elif seam == 'falloff':
+        halves = frame_halves(read_strips(session, max(n_frames, 1600)))
+        per_seam, rows, fits = fit_seams_falloff(halves, f_t, width, yres, gain=gain, dark=dark)
+        pooled, _ = pooled_falloff(fits)
+        trusted = np.isfinite(per_seam)
+        if not np.isfinite(pooled):
+            warn('the fall-off seam estimate failed at every seam: using the header layout (an overlap of 0)')
+            pooled = 0.0
+        overlaps = np.full(n - 1, pooled)
+        # A row offset is believed only where the two strips show the same tissue (similarity near 1 across the
+        # seam). Where they leave a gap the best row offset is a weak maximum and came out inconsistent from seam to
+        # seam on Curly20231103d162355tUTC, so the header's value (none) stands.
+        rows = np.array([r if f['peak'] is not None and f['peak'] >= 0.8 else 0.0 for r, f in zip(rows, fits)])
     else:
         overlaps = np.full(n - 1, 0.0 if seam == 'nominal' else float(seam))
         rows = np.zeros(n - 1)
-    if subpixel and seam == 'fit':
+    if refine and subpixel and seam == 'fit':
         overlaps, rows, _ = refine_seams(mean_strips, f_t, width, pixel, overlaps, rows, line_offset, gain, dark)
     if not subpixel:
         overlaps, rows = np.round(overlaps / pixel) * pixel, np.round(rows)
-    plan = stitch_plan(w, f_t, width, overlaps, pixel, mode, rows, line_offset, gain, dark, ramp)
+    plan = stitch_plan(w, f_t, width, overlaps, pixel, mode, rows, line_offset, gain, dark, ramp, ramp_threshold)
     agreement = overlap_agreement(mean_strips, plan)
     bad = check_overlap_agreement(agreement, mode, min_agreement, on_disagreement)
     return plan, {'settings': s, 'mean_strips': mean_strips, 'fits': fits, 'trusted': trusted, 'agreement': agreement,
                   'disagree': bad, 'line_offset': line_offset, 'gain': gain, 'dark': dark, 'ramp': ramp,
-                  'ramp_left': ramp_left_in(plan, mean_strips.shape[-2])}
+                  'fill_fraction_temporal': float(f_t), 'fill_fraction_source': f_source,
+                  'fill_fraction_header': f_header,
+                  'ramp_left': ramp_left_in(plan, mean_strips.shape[-2]),
+                  'ramp_left_before': ramp_left_in(plan, mean_strips.shape[-2], after_fill=False)}
 
 
-def ramp_left_in(plan, rows):
+def ramp_left_in(plan, rows, after_fill=True):
     """How much of the start-of-sweep dimming is still in the stitched plane, (rows, n_canvas): the brightness of each
-    canvas pixel relative to full brightness, 1 = none left. 1 everywhere with ramp 'correct'."""
+    canvas pixel relative to full brightness, 1 = none left. 1 everywhere with ramp 'correct'. For ramp 'lines' and
+    'drop' this is the plane AFTER the dimmed samples were dropped (a filled pixel has its neighbours' brightness, an
+    emptied column is NaN); ``after_fill=False`` gives the plane before that step, which is what decides which
+    samples are dropped."""
     if plan['ramp'] == 'correct':
         return np.ones((rows, plan['n_canvas']), np.float32)
     light = np.zeros((rows, plan['n_canvas']), np.float32)
     for i, (r_even, r_odd) in enumerate(plan['matrices']):
         own = np.empty((rows, plan['n_canvas']), np.float32)
         own[0::2], own[1::2] = r_even @ plan['gain'][0], r_odd @ plan['gain'][1]
-        if plan['ramp'] == 'select':
+        if plan['ramp'] in SELECTING:
             own[0::2] *= plan['prefer'][i][0]
             own[1::2] *= plan['prefer'][i][1]
         light += shift_rows(own, plan['row_shift'][i])
-    return light / gain_collected(plan, rows)
+    left = light / gain_collected(plan, rows)
+    if after_fill and plan['ramp'] in ('lines', 'drop'):
+        left = drop_dimmed(left.astype(np.float32), plan)
+    return left
 
 
 # ------------------------------------------------------------------------------------------------------- report ----
@@ -1396,6 +1696,11 @@ def plane_geometry(session, ops, overlaps_um=None, md=None, layout=None):
     f_t, f_source = md.get('fill_fraction_temporal'), 'metadata'
     if f_t is None:
         f_t, f_source = from_header('fillFractionTemporal'), 'raw file header'
+    if f_t is None and md.get('sample_rate') and md.get('resonant_scanner_frequency'):
+        # No value anywhere, but the pixel count of a line pins it to within one pixel: the middle of that range.
+        low, high = fill_fraction_from_pixel_count(w, md['sample_rate'], md['resonant_scanner_frequency'],
+                                                   md.get('pixel_bin_factor') or 1)
+        f_t, f_source = 0.5 * (low + high), 'pixel count of a line (%.4f to %.4f)' % (low, high)
     if f_t is None:
         f_t, f_source = FILL_FRACTION_ASSUMED, 'assumed'
         warn('%s: no temporal fill fraction in the metadata and no raw file here: using %.3f, the value of every '

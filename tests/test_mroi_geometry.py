@@ -263,3 +263,123 @@ def test_ramp_modes_select_takes_the_bright_copy_and_never_rescales():
     assert mg.ramp_mode(True) == 'correct' and mg.ramp_mode(False) == 'none' and mg.ramp_mode('select') == 'select'
     with pytest.raises(ValueError):
         mg.ramp_mode('flat')
+
+
+def ramped(strips, dark=30.0, level=6.0):
+    """Raw strips with the start-of-sweep ramp: even lines start dim at the left strip edge, odd lines at the right."""
+    ramp = np.ones((2, N))
+    ramp[0, :12] = np.linspace(0.2, 0.95, 12)
+    ramp[1, -12:] = np.linspace(0.95, 0.2, 12)
+    raw = np.empty_like(strips)
+    for parity in (0, 1):
+        raw[:, parity::2] = dark + (level + strips[:, parity::2]) * ramp[parity]
+    return raw, dark, level
+
+
+def test_ramp_lines_and_drop_get_rid_of_the_dimmed_samples_where_strips_only_touch():
+    """Strips that only touch have no second copy for 'select' to take, so the dim start of every sweep stays in the
+    plane. 'lines' replaces each dimmed line by the full-brightness lines above and below it, without rescaling a
+    value. 'drop' empties the columns instead."""
+    strips, view, left, width = scene_and_strips(np.random.default_rng(7), overlaps=(0.0, 0.0), row_offsets=(0.0, 0.0))
+    raw, dark, level = ramped(strips)
+    gain = mg.edge_gain(raw, dark)
+    plans = {m: mg.stitch_plan(N, F, width, (0.0, 0.0), 1.0, 'crossfade', gain=gain, dark=dark, ramp=m)
+             for m in ('select', 'lines', 'drop')}
+    out = {m: mg.stitch(raw.copy(), plans[m]) for m in plans}
+    truth = dark + level + view((np.arange(plans['select']['n_canvas']) + 0.5) * 1.0, 0.0)
+    rows, seam = slice(8, -8), slice(int(left[1]) - 6, int(left[1]) + 6)
+    rms = {m: float(np.sqrt(np.nanmean((out[m][rows, seam] - truth[rows, seam]) ** 2))) for m in out}
+    assert rms['select'] > 1.5 and rms['lines'] < 0.2                      # the dimming is gone, the tissue is right
+    assert np.mean(out['select'][rows, seam] - truth[rows, seam]) < -1.0   # 'select' leaves the seam too dark
+    assert abs(np.mean(out['lines'][rows, seam] - truth[rows, seam])) < 0.05
+    # what is left of the ramp: 'select' says how much, 'lines' and 'drop' leave none
+    n_rows = raw.shape[-2]
+    assert mg.ramp_left_in(plans['select'], n_rows).min() < 0.5
+    assert mg.ramp_left_in(plans['lines'], n_rows).min() > 0.9
+    assert np.nanmin(mg.ramp_left_in(plans['drop'], n_rows)) > 0.9
+    # only the dimmed columns are touched: everywhere else the three modes give the same plane
+    dim = mg.dimmed_lines(plans['lines'], n_rows)
+    assert 0 < dim['columns'].sum() < 0.15 * plans['lines']['n_canvas']
+    clean = ~dim['columns']
+    assert np.array_equal(out['lines'][:, clean], out['select'][:, clean])
+    assert np.array_equal(out['drop'][:, clean], out['select'][:, clean])
+    assert np.isnan(out['drop'][:, dim['columns']]).all() and not np.isnan(out['lines']).any()
+    # a filled pixel is the mean of its two vertical neighbours (which were not dimmed)
+    r, c = [int(v[0]) for v in np.nonzero(dim['up'][5:-5] & dim['down'][5:-5])]
+    r += 5
+    assert np.isclose(out['lines'][r, c], 0.5 * (out['lines'][r - 1, c] + out['lines'][r + 1, c]))
+    # like 'select', 'lines' is a fixed-weight average of raw values: linear, and blind to the dark level
+    assert np.allclose(mg.stitch(2.0 * raw + 7.0, plans['lines']), 2.0 * out['lines'] + 7.0, atol=2e-2)
+    other = mg.stitch_plan(N, F, width, (0.0, 0.0), 1.0, 'crossfade', gain=gain, dark=dark + 10.0, ramp='lines')
+    assert np.allclose(mg.stitch(raw.copy(), other), out['lines'], atol=2e-2)
+    # the threshold decides what counts as dimmed: a lower one drops fewer samples
+    few = mg.stitch_plan(N, F, width, (0.0, 0.0), 1.0, 'crossfade', gain=gain, dark=dark, ramp='lines', ramp_threshold=0.5)
+    assert 0 < mg.dimmed_lines(few, n_rows)['dim'].sum() < dim['dim'].sum()
+    assert set(mg.RAMP_MODES) == {'select', 'lines', 'drop', 'correct', 'none'}
+
+
+def noisy_halves(rng, overlap, rows=600, corr=6.0, noise=0.2):
+    """Two noisy pictures of three raw strips whose neighbours overlap by ``overlap`` (negative: a gap), with the
+    start-of-sweep ramp: what fit_seams_falloff takes."""
+    width = float(N)
+    edges = np.arange(3) * (width - overlap)
+    tex = ndimage.gaussian_filter(rng.standard_normal((rows, int((edges[-1] + width + 40) * 4))), (corr, corr * 4))
+    tex /= tex.std()
+    pos = mg.pixel_positions(N, F, width)
+    clean = np.stack([sample(tex, pos + edges[i] + width / 2 + 20.0) for i in range(3)])
+    raw, dark, _ = ramped(clean)
+    return np.stack([raw + noise * rng.standard_normal(raw.shape) for _ in (0, 1)]), width, dark
+
+
+@pytest.mark.parametrize('overlap,tolerance', [(7.0, 1.0), (0.0, 2.5), (-4.0, 3.0)])
+def test_falloff_finds_the_seam_of_strips_that_overlap_touch_or_leave_a_gap(overlap, tolerance):
+    """The column-matching fit needs shared columns. The fall-off estimate does not: it places strips that touch or
+    leave a gap as well, from how similar columns on the two sides of the seam are. One value for all seams (pooled)
+    is steadier than a single seam."""
+    pooled = []
+    for seed in range(3):
+        halves, width, dark = noisy_halves(np.random.default_rng(40 + seed), overlap)
+        gain = mg.edge_gain(halves.mean(0), dark)
+        overlaps, rows, fits = mg.fit_seams_falloff(halves, F, width, 1.0, gain=gain, dark=dark)
+        assert overlaps.shape == (2,) and len(fits) == 2 and np.all(rows == 0)
+        pooled.append(mg.pooled_falloff(fits)[0])
+        if overlap > 0:
+            assert min(f['peak'] for f in fits) > 0.9                      # the strips do show the same tissue
+    assert abs(np.mean(pooled) - overlap) < tolerance
+    assert np.isnan(mg.pooled_falloff([{'overlap': np.nan, 'curve': None}])[0])
+    if overlap <= 0:
+        # Without shared tissue a search for the row offset finds nothing real (the true offset here is 0), which is
+        # why the search is off by default.
+        searched = mg.fit_seams_falloff(halves, F, width, 1.0, gain=gain, dark=dark, max_dy=2)[1]
+        assert np.all(np.abs(searched) <= 2)
+
+
+def test_refining_a_seam_by_agreement_is_biased_and_off_by_default():
+    """Why plan_session no longer refines seams unless asked (2026-12-29): on strips with a known overlap the column
+    matching is right and the refinement on top of it lands more than a pixel too low."""
+    import inspect
+    assert inspect.signature(mg.plan_session).parameters['refine'].default is False
+    errors = {'matched': [], 'refined': []}
+    for seed in range(4):
+        halves, width, dark = noisy_halves(np.random.default_rng(60 + seed), 8.0)
+        mean = halves.mean(0)
+        gain = mg.edge_gain(mean, dark)
+        overlaps, rows, _, trusted = mg.fit_seams(mean, F, width, 1.0, gain=gain, dark=dark)
+        refined, _, _ = mg.refine_seams(mean, F, width, 1.0, overlaps, rows, 0.0, gain, dark)
+        errors['matched'].extend((overlaps - 8.0)[trusted])
+        errors['refined'].extend((refined - 8.0)[trusted])
+    assert len(errors['matched']) >= 4
+    assert abs(np.mean(errors['matched'])) < 0.6 and np.mean(errors['refined']) < -1.0
+
+
+def test_frame_halves_and_fill_fraction_from_the_pixel_count():
+    frames = np.arange(24, dtype=float).reshape(6, 2, 2)
+    halves = mg.frame_halves(frames)
+    assert halves.shape == (2, 2, 2) and np.allclose(halves[0], frames[0::2].mean(0)) and np.allclose(halves[1], frames[1::2].mean(0))
+    # The number of pixels in a line pins the temporal fill fraction: the header values of two real recordings
+    # (0.722 with 146 pixels, 0.718 with 145) both lie in the range their pixel count gives.
+    low, high = mg.fill_fraction_from_pixel_count(146, 4870870.0, 12027.4)
+    assert low <= 0.722 < high and high - low < 0.006
+    low, high = mg.fill_fraction_from_pixel_count(145, 4870900.0, 12027.4)
+    assert low <= 0.718 < high
+    assert np.allclose(mg.fill_fraction_from_pixel_count(100, 400.0, 1.0, 2), (1.0, 1.01))   # 100 groups fit one line

@@ -47,14 +47,43 @@ parser.add_argument('--undistort', action='store_true',
 parser.add_argument('--overlap_mode', default='crossfade', choices=['crossfade', 'split', 'average', 'left', 'right'],
                     help='With --undistort: how the two copies of the tissue in an overlap are combined. '
                          '[optional, default: crossfade]')
-parser.add_argument('--ramp', default='select', choices=['select', 'correct', 'none'],
-                    help="With --undistort: the start-of-sweep brightness ramp at the strip edges. 'select' never "
-                         "rescales a pixel value and takes the full-brightness copy where strips overlap; 'correct' "
+parser.add_argument('--ramp', default='select', choices=['select', 'lines', 'drop', 'correct', 'none'],
+                    help="With --undistort: the start-of-sweep brightness ramp at the strip edges (every sweep of the "
+                         "mirror starts dim, on one line parity at each strip edge). 'select' never rescales a pixel "
+                         "value and takes the full-brightness copy where strips overlap, and leaves the dimmed samples "
+                         "in where they do not; 'lines' does the same and then replaces every dimmed sample that is "
+                         "left by the mean of the full-brightness lines directly above and below it (nothing "
+                         "rescaled, no tissue lost; the mode for strips that only touch); 'drop' empties every column "
+                         "that still holds a dimmed sample (for tests: that tissue is gone from the movie); 'correct' "
                          "divides every frame by the measured gain (flat-field); 'none' ignores the ramp. "
                          "[optional, default: select]")
+parser.add_argument('--ramp_threshold', type=float, default=0.9,
+                    help="With --ramp lines or drop: a sample counts as dimmed when it kept less than this share of "
+                         "full brightness. [optional, default: 0.9]")
 parser.add_argument('--seam', default='fit',
-                    help="With --undistort: 'fit' measures every seam from the data, 'nominal' uses the header layout, "
-                         "a number is an overlap in um for every seam. [optional, default: fit]")
+                    help="With --undistort: where neighbouring strips sit. 'fit' measures every seam by matching the "
+                         "columns the two strips share (needs strips that overlap; a seam it cannot measure gets the "
+                         "header layout); 'falloff' measures ONE overlap for all seams from how fast the tissue's "
+                         "texture loses its similarity with distance, which also works for strips that only touch or "
+                         "leave a gap; 'nominal' uses the header layout; a number is an overlap in um for every seam "
+                         "(negative: a gap). [optional, default: fit]")
+parser.add_argument('--refine_seams', action='store_true',
+                    help="With --undistort --seam fit: move each seam to where its two copies agree best. This was "
+                         "done by default until 2026-12-29 and is biased (it lands 1.6 um too low on synthetic strips "
+                         "with a known overlap), so it is off unless asked for. [optional]")
+parser.add_argument('--fill_fraction', default='header',
+                    help="With --undistort: the temporal fill fraction of the resonant sweep, which sets the shape of "
+                         "the sinusoid that is undone. 'header' is the recording's own value; 'measure' takes it from "
+                         "the texture of raw frames (a check at fine pixels, not reliable at 3 um pixels); a number "
+                         "is used as given. [optional, default: header]")
+parser.add_argument('--canvas_pixel_um', type=float, default=None,
+                    help="With --undistort: the pixel size of the saved movie ALONG X, in um. Default: the pixel size "
+                         "along y, so that pixels are square. A smaller value keeps the fine sampling the resonant "
+                         "mirror gives at the strip edges, where raw pixels are about half the nominal size (1.6 um "
+                         "at 3 um pixels), at the price of pixels that are no longer square: the movie is finer along "
+                         "x than along y, and everything downstream that counts in pixels has to know (cell diameter "
+                         "as a (y, x) pair, neuropil masks, block sizes). The *_stitch.json records the value. "
+                         "[optional, default: the y pixel size]")
 parser.add_argument('--no_subpixel', action='store_true',
                     help='With --undistort: round seam positions and row offsets to whole pixels. [optional]')
 parser.add_argument('--min_agreement', type=float, default=0.7,
@@ -67,6 +96,10 @@ parser.add_argument('--no_flyback_level', action='store_true',
                          'baseline plus stimulus-display light, measured on the beam-blanked flyback rows between the '
                          'MROIs, which no preprocessed file keeps) is saved beside the output. Nothing is subtracted '
                          'from the data. [optional]')
+parser.add_argument('--no_tif', action='store_true',
+                    help='Do not write the TIFF copy of the movie. The HDF5 file holds the same frames and is what '
+                         'process_with_suite2p.py reads; the TIFF doubles the disk space and the writing time. '
+                         '[optional, default: write both]')
 parser.add_argument('--chunk_frames', type=int, default=0,
                     help='Work through the recording this many frames at a time (500 is a good value) instead of '
                          'holding all of it in memory, which takes about five times the size of the raw file. The '
@@ -94,7 +127,7 @@ if not is_tiff(source):
 p = dict()
 p['save'] = dict()
 p['save']['hdf5'] = True
-p['save']['tif'] = True
+p['save']['tif'] = not opts.no_tif
 p['save']['metadata'] = True
 p['save']['mean'] = True
 p['save']['video'] = True
@@ -125,7 +158,19 @@ sp = source_path + os.path.sep
 # With the unsigned type any negative value forces a shift of the whole movie (see --output_dtype).
 final_dtype = np.dtype(opts.output_dtype).type
 if opts.undistort:
+    # Every option that changes the pixels of the movie is in its name, so that two movies made differently can sit
+    # side by side and an extraction's ops say which one it read. Defaults add nothing (the names of earlier movies).
     preproc_tag = 'undist_{}'.format(opts.overlap_mode) + ('' if opts.ramp == 'select' else '_ramp{}'.format(opts.ramp))
+    if opts.ramp in ('lines', 'drop') and opts.ramp_threshold != 0.9:
+        preproc_tag += 'thr{:g}'.format(opts.ramp_threshold).replace('.', 'p')
+    if opts.seam != 'fit':
+        preproc_tag += '_seam{}'.format(opts.seam).replace('.', 'p').replace('-', 'm')
+    if opts.refine_seams:
+        preproc_tag += '_refined'
+    if opts.fill_fraction != 'header':
+        preproc_tag += '_ff{}'.format(opts.fill_fraction).replace('.', 'p')
+    if opts.canvas_pixel_um is not None:
+        preproc_tag += '_xpx{:g}um'.format(opts.canvas_pixel_um).replace('.', 'p')
     p['save']['metadata'] = False  # the session metadata files describe the classic geometry: leave them alone
 else:
     preproc_tag = 'olap{:02d}px'.format(overlap_px)
@@ -188,18 +233,34 @@ def plan_undistort(mean_strips):
     """The stitch plan for --undistort from the mean of raw strips sampled across the recording (n_strips, rows, px).
     Also puts what was found into md['stitch'] and writes it to *_stitch.json."""
     import mroi_geometry
-    seam = opts.seam if opts.seam in ('fit', 'nominal') else float(opts.seam)
+    seam = opts.seam if opts.seam in ('fit', 'falloff', 'nominal') else float(opts.seam)
+    fill_fraction = opts.fill_fraction if opts.fill_fraction in ('header', 'measure') else float(opts.fill_fraction)
     plan, stitch_info = mroi_geometry.plan_session(source_path, mean_strips, mode=opts.overlap_mode, seam=seam,
-                                                   min_agreement=opts.min_agreement,
+                                                   pixel=opts.canvas_pixel_um, min_agreement=opts.min_agreement,
                                                    on_disagreement=opts.on_disagreement,
-                                                   subpixel=not opts.no_subpixel, ramp=opts.ramp)
-    md['stitch'] = {'overlap_mode': opts.overlap_mode, 'seam': opts.seam, 'pixel_um': plan['pixel'], 'ramp': opts.ramp,
-                    'ramp_left_min': float(stitch_info['ramp_left'].min()),
-                    'ramp_left_fraction_below_0p9': float((stitch_info['ramp_left'] < 0.9).mean()),
+                                                   subpixel=not opts.no_subpixel, ramp=opts.ramp,
+                                                   fill_fraction=fill_fraction, ramp_threshold=opts.ramp_threshold,
+                                                   refine=opts.refine_seams)
+    # ramp_left: how much of full brightness every pixel of the saved movie has (1 = no dimming left; NaN = a column
+    # emptied by --ramp drop). ramp_left_before: the same before --ramp lines or drop acted.
+    left, before = stitch_info['ramp_left'], stitch_info['ramp_left_before']
+    md['stitch'] = {'overlap_mode': opts.overlap_mode, 'seam': opts.seam, 'refine_seams': bool(opts.refine_seams),
+                    'pixel_um': plan['pixel'], 'row_um': float(md['fov']['resolution_umpx'][1]),
+                    'ramp': opts.ramp, 'ramp_threshold': float(opts.ramp_threshold),
+                    'ramp_left_min': float(np.nanmin(left)),
+                    'ramp_left_fraction_below_0p9': float(np.nanmean(left < 0.9)),
+                    'ramp_fraction_dimmed_before': float(np.mean(before < opts.ramp_threshold)),
+                    'ramp_fraction_emptied': float(np.mean(np.isnan(left))),
                     'w_px': plan['n_canvas'], 'overlaps_um': plan['overlaps'].tolist(),
                     'row_shift_px': plan['row_shift'].tolist(), 'line_offset_px': plan['line_offset'],
                     'dark': plan['dark'], 'fill_fraction_temporal': plan['fill_fraction_temporal'],
+                    'fill_fraction_source': stitch_info['fill_fraction_source'],
+                    'fill_fraction_header': stitch_info['fill_fraction_header'],
                     'agreement': [a['r'] for a in stitch_info['agreement']]}
+    if seam == 'falloff' and stitch_info['fits']:
+        md['stitch']['falloff_overlap_per_seam_um'] = [float(f['overlap']) for f in stitch_info['fits']]
+        md['stitch']['falloff_peak_similarity'] = [None if f['peak'] is None else float(f['peak'])
+                                                    for f in stitch_info['fits']]
     with open(source_path + os.path.sep + source_name + '_preprocd_' + preproc_tag + '_stitch.json', 'w') as sjf:
         json.dump(md['stitch'], sjf, indent=4, sort_keys=True)
     return plan
