@@ -245,11 +245,15 @@ def bayesian_tuning(ds, metric='Fzsc', baseline='isi', models=None, noise='gauss
 
 
 def process_session(session_path, metric='Fzsc', variant=None, baseline_method='medianbw',
-                    compute_dsi=True, additive_level='none', additive_level_smooth_sec=0.0, **selectivity_options):
+                    compute_dsi=True, additive_level='none', additive_level_smooth_sec=0.0,
+                    f0_floor=None, f0_floor_action='blank', **selectivity_options):
     """Thin gratings driver: a session path -> per-ROI orientation/direction tuning, via the shared
     loaders + container, filtering to drifting-grating trials. Returns a results dict with the
     response Dataset, the load context, and the tuning arrays. ``selectivity_options`` go to
     orientation_selectivity (method, baseline, negative, fit, n_boot, alpha).
+
+    ``f0_floor`` / ``f0_floor_action`` (None by default) are the opt-in floor on F0, which concerns dF/F only: see
+    sessionio.build_session_response_table. ``context['f0_floor']`` records what was applied.
 
     ``additive_level`` ('none' by default, 'light' or 'full') is the opt-in display-light subtraction
     (sessionio.load_additive_level). This driver applies no neuropil correction, so the additive level (the display
@@ -265,8 +269,13 @@ def process_session(session_path, metric='Fzsc', variant=None, baseline_method='
             session_path, n_frames=s2p['Frois'].shape[1], mode=additive_level,
             smooth_sec=additive_level_smooth_sec, framerate=md['framerate'],
             **sessionio.extraction_identity(s2p))
+    if f0_floor_action not in sessionio.F0_FLOOR_ACTIONS:
+        raise ValueError('f0_floor_action must be one of %s, got %r' % (sessionio.F0_FLOOR_ACTIONS, f0_floor_action))
+    floor, floor_info = sessionio.resolve_f0_floor(f0_floor, session_path, s2p, n_frames=s2p['Frois'].shape[1],
+                                                   scale=level_info.get('scale'))
     traces = sessionio.compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method,
-                                                    additive_level=level)
+                                                    additive_level=level, f0_floor=floor,
+                                                    f0_floor_action=f0_floor_action)
 
     stimlog, prov = sessionio.load_stimlog(session_path)
     stimlog = sessionio.correct_acqfr_index(stimlog)
@@ -278,14 +287,17 @@ def process_session(session_path, metric='Fzsc', variant=None, baseline_method='
                                                             md.get('stim_locked_to_acqfr', True))
     gratings_log = sessionio.trim_to_imaged_trials(gratings_log, traces['Fraw'].shape[1],
                                                    n_samp_isi, n_samp_stim)
+    blanked = response_table.DFF_METRICS if (floor is not None and f0_floor_action == 'blank') else ()
     ds = response_table.build_response_table(traces, gratings_log, n_samp_isi, n_samp_stim,
-                                             framerate=md['framerate'])
+                                             framerate=md['framerate'], incomplete=blanked)
+    if floor is not None:
+        ds, floor_info = sessionio.apply_f0_floor_to_table(ds, traces['F0'], floor, f0_floor_action, floor_info)
     ds = attach_condition_metadata(ds, build_condition_metadata(gratings_log))
     return {
         'dataset': ds,
         'context': {'md': md, 's2p': s2p, 'traces': traces, 'stimlog': gratings_log,
                     'n_samp_isi': n_samp_isi, 'n_samp_stim': n_samp_stim, 'stim_provenance': prov,
-                    'additive_level': level_info},
+                    'additive_level': level_info, 'f0_floor': floor_info},
         'tuning': orientation_selectivity(ds, metric, compute_dsi=compute_dsi, **selectivity_options),
     }
 

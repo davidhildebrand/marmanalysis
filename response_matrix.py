@@ -101,12 +101,16 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
                           denoise=False, psn_mode='conservative', normalize=None, reliability_splits=100,
                           neuropil_subtract=True, neucoeff=0.7, roi_subsample=None, roi_subsample_seed=0,
                           equalize_repeats=False, roi_select=None, additive_level='none',
-                          additive_level_smooth_sec=0.0, roi_positions=None, seam_distance=False):
+                          additive_level_smooth_sec=0.0, roi_positions=None, seam_distance=False,
+                          f0_floor=None, f0_floor_action='blank'):
     """Assemble the (roi x condition) response matrix + positions + condition map for one session.
 
     ``roi_subsample`` / ``roi_select`` are passed through to ``sessionio.build_session_response_table`` (random
     subset vs explicit index array, e.g. one spatial tile of a large field). So are ``additive_level`` ('none' by
-    default, 'light' or 'full': the opt-in display-light subtraction) and ``additive_level_smooth_sec``.
+    default, 'light' or 'full': the opt-in display-light subtraction) and ``additive_level_smooth_sec``, and
+    ``f0_floor`` / ``f0_floor_action`` (None by default: the opt-in floor on F0, which concerns dF/F only; with
+    'blank' a trial in which an ROI's F0 is below the floor is left out of that ROI's response, and the result's
+    ``f0_floor`` says how many ROIs and trials that met).
     ``roi_positions``: 'nominal' or 'corrected' (see ``roi_positions_um``); None takes ROI_POSITIONS_DEFAULT. The
     result names the mode used in ``roi_positions``.
     ``seam_distance``: False by default. True adds ``roi_seam``, where every ROI sits relative to the seams between
@@ -122,7 +126,11 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
     -- removes per-cell GAIN while preserving tuning shape. Pair it with a real gate or reliability weighting:
     normalising hands a weak noisy cell the same weight as a strongly driven one.
     """
-    level_kw = dict(additive_level=additive_level, additive_level_smooth_sec=additive_level_smooth_sec)
+    level_kw = dict(additive_level=additive_level, additive_level_smooth_sec=additive_level_smooth_sec,
+                    f0_floor=f0_floor, f0_floor_action=f0_floor_action)
+    if denoise and f0_floor is not None and f0_floor_action == 'blank' and metric in rt.DFF_METRICS:
+        raise ValueError("denoise=True needs complete trials, and the F0 floor in 'blank' mode empties trials of dF/F. "
+                         "Use f0_floor_action='clip', no floor, or a metric that is not dF/F.")
     ds, ctx = sessionio.build_session_response_table(session_path, variant=variant,
                                                      eye_gate_mode=eye_gate_mode,
                                                      neuropil_subtract=neuropil_subtract, neucoeff=neucoeff,
@@ -172,7 +180,7 @@ def build_response_matrix(session_path, metric='Fzsc', eye_gate_mode='landing_wi
         'condition_ids': ds['condition'].values,
         'metric': metric, 'eye_gate_mode': eye_gate_mode, 'denoise': bool(denoise),
         'neuropil_subtract': ctx['neuropil']['subtracted'], 'neucoeff': ctx['neuropil']['neucoeff'],
-        'additive_level': ctx['additive_level']['mode'],
+        'additive_level': ctx['additive_level']['mode'], 'f0_floor': ctx['f0_floor'],
         'normalize': normalize, 'n_trials_excluded': int(excluded.sum()),
         'framerate': ctx['md']['framerate'], 'session': os.path.basename(session_path.rstrip('/')),
         'session_path': session_path,

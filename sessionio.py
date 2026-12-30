@@ -483,6 +483,7 @@ class Traces(dict):
     warning (response_table.warn_if_dff_without_additive_level) when 'FdFF' is read from it without the full level
     taken off. Looping over the items does not warn; only asking for 'FdFF' by name does."""
     additive_level = None
+    f0_floor = None                    # the floor on F0 the dF/F was computed with (counts of the traces), or None
 
     def __getitem__(self, key):
         response_table.warn_if_dff_without_additive_level(key, self.additive_level)
@@ -610,11 +611,104 @@ def load_additive_level(session_path, n_frames=None, mode='full', smooth_sec=0.0
     return level, info
 
 
+# The floor on F0 for dF/F (opt-in, OFF by default; DH 2026-12-30). dF/F = (F - F0) / F0 has no guard of its own:
+# where the baseline F0 of an ROI is near zero or negative it explodes or flips sign. On Curly20231103d162355tUTC with
+# nothing subtracted 67 of 3,000 ROIs reach F0 <= 0 and dF/F reaches 2e7. With additive_level='full' none does, but 50
+# ROIs fall below 10 counts and 3 still exceed |dF/F| of 10.
+# WHY NOT A FLOOR OF 1 COUNT (DH's question): it stops the division by zero and nothing else. What makes dF/F wrong is
+# F0 being small against its own error, and F0 is only known to within the error of the additive level under it,
+# which fluctuates by a few counts (SD 2 to 8 over a recording). An F0 of 10 counts that is off by 5 gives a dF/F
+# anywhere from 0.67 to 2 times the true one. So the floor is a number of counts chosen against that error: a value
+# given by the caller, or 'auto' = F0_FLOOR_AUTO_SD x the SD over frames of the session's additive level
+# (resolve_f0_floor). A rule of thumb, not a derivation.
+# ONLY dF/F IS TOUCHED. The z-score does not divide by F0, so 'Fzsc', 'F0' and 'Fraw' come out exactly as without the
+# floor, and the z-score stays the default metric.
+# Two actions on the frames whose F0 is below the floor:
+#   'blank'  dF/F is NaN there. In a response table every trial of that ROI that holds such a frame is then emptied
+#            whole and recorded (response_table.blank_trials_below_f0_floor), so analyses skip it for that ROI only.
+#   'clip'   dF/F is divided by the floor instead of F0. Finite everywhere, but no longer a fraction of that ROI's own
+#            baseline where it applies. Kept as the other choice (a floor of 1 count with 'clip' is the minimal guard).
+F0_FLOOR_ACTIONS = response_table.F0_FLOOR_ACTIONS
+F0_FLOOR_AUTO_SD = 3.0
+
+
+def dff_with_f0_floor(fd, f0, floor, action='blank'):
+    """dF/F = ``fd`` / ``f0`` with a floor (counts, in the units of the traces, > 0) on the denominator. See the note
+    above. Returns (dF/F, below): ``below`` is True where ``f0 < floor``. 'blank' leaves NaN there, 'clip' divides by
+    the floor there. Frames at or above the floor are divided by ``f0`` in both, as without a floor."""
+    if action not in F0_FLOOR_ACTIONS:
+        raise ValueError('f0_floor_action must be one of %s, got %r' % (F0_FLOOR_ACTIONS, action))
+    floor = float(floor)
+    if not (np.isfinite(floor) and floor > 0):
+        raise ValueError('f0_floor must be a positive number of counts, got %r' % (floor,))
+    below = f0 < floor
+    if action == 'clip':
+        return fd / np.maximum(f0, floor), below
+    fdff = np.full(np.shape(fd), np.nan, dtype=np.result_type(fd, f0))
+    np.divide(fd, f0, out=fdff, where=~below)
+    return fdff, below
+
+
+def resolve_f0_floor(f0_floor, session_path=None, s2p=None, n_frames=None, scale=None):
+    """The floor on F0 IN THE UNITS OF THE TRACES, and what it is: (floor, info). ``f0_floor``:
+      None     no floor (the default): returns (None, {'floor': None}).
+      a number counts of the traces as extracted. For extractions of signed movies (written since 2026-12-20) those are
+               raw counts. For extractions of the unsigned movies of 2024-08 to 2026-12 a trace count is TWO raw
+               counts (suite2p halves unsigned input). ``scale`` (counts of the traces per raw count, when the
+               caller knows it from load_additive_level) only serves to report the floor in raw counts too.
+      'auto'   F0_FLOOR_AUTO_SD (3) x the SD over frames of the session's whole additive level, in the units of the
+               extraction ``s2p`` (load_additive_level, mode 'full'). Needs the session's flyback-level file and the
+               extraction's calibration, and raises as load_additive_level does when either is missing.
+    ``info``: 'floor', 'source', 'scale' and 'floor_raw_counts' (None when the scale is not known), and for 'auto'
+    'level_sd' (counts of the traces)."""
+    if f0_floor is None:
+        return None, {'floor': None}
+    if isinstance(f0_floor, str):
+        if f0_floor != 'auto':
+            raise ValueError("f0_floor must be None, a positive number of counts or 'auto', got %r" % (f0_floor,))
+        level, level_info = load_additive_level(session_path, n_frames=n_frames, mode='full', **extraction_identity(s2p))
+        sd = float(np.std(level))
+        floor, scale = F0_FLOOR_AUTO_SD * sd, float(level_info['scale'])
+        if not floor > 0:
+            raise ValueError('the additive level of %s does not vary: no automatic floor, give a number' % session_path)
+        return floor, {'floor': floor, 'source': "auto: %g x the SD over frames of the session's additive level"
+                       % F0_FLOOR_AUTO_SD, 'level_sd': sd, 'scale': scale, 'floor_raw_counts': floor / scale}
+    floor = float(f0_floor)
+    if not (np.isfinite(floor) and floor > 0):
+        raise ValueError('f0_floor must be a positive number of counts, got %r' % (f0_floor,))
+    return floor, {'floor': floor, 'source': 'given', 'scale': None if scale is None else float(scale),
+                   'floor_raw_counts': None if not scale else floor / float(scale)}
+
+
+def apply_f0_floor_to_table(ds, f0, floor, action, info=None):
+    """Put the floor on F0 into a response table built from traces that were computed with it: the trials in which
+    an ROI's F0 is below the floor are recorded (and emptied in 'blank' mode) by
+    response_table.blank_trials_below_f0_floor, and every ROI gets ``f0_below_floor_fraction``, the share of the
+    recording's frames in which its F0 (``f0``, (n_roi, n_frames)) is below the floor, so that an ROI can be left
+    out as a whole. Returns (dataset, info) with the counts of what was affected added to ``info``."""
+    below = np.asarray(f0) < floor
+    ds = response_table.blank_trials_below_f0_floor(ds, floor, action=action)
+    ds = ds.assign_coords(f0_below_floor_fraction=('roi', below.mean(axis=1)))
+    mask = ds[response_table.F0_FLOOR_MASK].values
+    out = dict(info or {'floor': float(floor)})
+    out.update({'action': action, 'n_rois': int(below.shape[0]), 'n_rois_below': int(below.any(axis=1).sum()),
+                'n_rois_always_below': int(below.all(axis=1).sum()), 'frames_below_share': float(below.mean()),
+                'n_roi_trials_below': int(mask.sum()), 'roi_trials_below_share': float(mask.mean()),
+                'n_rois_with_a_trial_below': int(mask.any(axis=(1, 2)).sum())})
+    return ds, out
+
+
 def compute_fluorescence_metrics(frois, framerate, window=60, method='medianbw',
-                                 fneu=None, neucoeff=0.7, neuropil_subtract=True, additive_level=None):
+                                 fneu=None, neucoeff=0.7, neuropil_subtract=True, additive_level=None,
+                                 f0_floor=None, f0_floor_action='blank'):
     """Baseline F0 and the dF/F + z-scored traces from raw ROI fluorescence.
     Replicates analysis_for_images.py:985-994 (images use method='medianbw', dots use 'meanbw').
     Returns {'FdFF', 'Fzsc', 'F0', 'Fraw'}.
+
+    Floor on F0 (opt-in, OFF by default). ``f0_floor`` is a number of counts in the units of ``frois``; with ``None``
+    nothing changes. Where F0 is below it, 'FdFF' is NaN (``f0_floor_action='blank'``) or divided by the floor instead
+    of F0 ('clip'). ONLY 'FdFF' is touched: 'Fzsc', 'F0' and 'Fraw' are the same with and without the floor. See the
+    note above dff_with_f0_floor.
 
     Additive level (opt-in, OFF by default). ``additive_level`` is one value per frame (load_additive_level): the
     stimulus-display light, with or without the detector baseline, which sit in every pixel and therefore in every
@@ -649,7 +743,7 @@ def compute_fluorescence_metrics(frois, framerate, window=60, method='medianbw',
         fc = frois                                            # identity: Fraw stays the input object
     f0 = filters.calculate_baselines(fc, framerate=framerate, window=window, method=method)
     fd = fc - f0
-    fdff = fd / f0
+    fdff = fd / f0 if f0_floor is None else dff_with_f0_floor(fd, f0, f0_floor, f0_floor_action)[0]
     fzsc = (fd - np.mean(fd, axis=1)[:, np.newaxis]) / np.std(fd, axis=1)[:, np.newaxis]
     return {'FdFF': fdff, 'Fzsc': fzsc, 'F0': f0, 'Fraw': fc}
 
@@ -726,8 +820,19 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
                                  eye_gate_mode='none', eye_gate_kw=None,
                                  neuropil_subtract=True, neucoeff=0.7,
                                  roi_subsample=None, roi_subsample_seed=0, equalize_repeats=False,
-                                 roi_select=None, additive_level='none', additive_level_smooth_sec=0.0):
+                                 roi_select=None, additive_level='none', additive_level_smooth_sec=0.0,
+                                 f0_floor=None, f0_floor_action='blank'):
     """Load a session end-to-end into a response_table xarray Dataset.
+
+    Floor on F0 for dF/F (opt-in). ``f0_floor=None`` (the DEFAULT) changes nothing. A number (counts of the traces)
+    or ``'auto'`` (3 x the SD of the session's additive level, resolve_f0_floor) puts a floor under the baseline that
+    dF/F divides by. ``f0_floor_action='blank'``: for each ROI, every trial in which its F0 is below the floor at any
+    frame has its dF/F emptied and is recorded in the coordinate ``f0_below_floor`` (roi, condition, repeat), so the
+    analyses of response_table skip that trial for that ROI only. ``'clip'``: dF/F is divided by the floor there and
+    nothing is emptied (the coordinate still marks the trials). Either way ``f0_below_floor_fraction`` (roi) gives the
+    share of the recording in which an ROI is below the floor, and ``context['f0_floor']`` what was applied and how
+    many ROIs and trials it met. ONLY dF/F is concerned: z-scores, F0 and Fraw are unchanged. The floor guards the
+    division. It does not replace ``additive_level='full'``, without which F0 is wrong in the first place.
 
     Additive level / display-light subtraction (opt-in). ``additive_level='none'`` (the DEFAULT) changes nothing
     and loads nothing. ``'light'`` subtracts the stimulus-display light of every frame from F and Fneu before
@@ -788,12 +893,18 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
         level, level_info = load_additive_level(session_path, n_frames=s2p['Frois'].shape[1], mode=additive_level,
                                                 smooth_sec=additive_level_smooth_sec, framerate=md['framerate'],
                                                 **extraction_identity(s2p))
+    if f0_floor_action not in F0_FLOOR_ACTIONS:
+        raise ValueError('f0_floor_action must be one of %s, got %r' % (F0_FLOOR_ACTIONS, f0_floor_action))
+    floor, floor_info = resolve_f0_floor(f0_floor, session_path, s2p, n_frames=s2p['Frois'].shape[1],
+                                         scale=level_info.get('scale'))
     traces = Traces(compute_fluorescence_metrics(s2p['Frois'], md['framerate'], method=baseline_method,
                                                  fneu=s2p['Fneu'], neucoeff=neucoeff,
-                                                 neuropil_subtract=neuropil_subtract, additive_level=level))
+                                                 neuropil_subtract=neuropil_subtract, additive_level=level,
+                                                 f0_floor=floor, f0_floor_action=f0_floor_action))
     # Which additive level these traces had subtracted travels with them (and with the table, below): dF/F read from
     # them without the full level taken off raises response_table.AdditiveLevelWarning. z-scores are not affected.
     traces.additive_level = additive_level
+    traces.f0_floor = floor
     n_frames = s2p['Frois'].shape[1]
 
     stimlog, stim_prov = load_stimlog(session_path, paradigm=paradigm)
@@ -802,16 +913,20 @@ def build_session_response_table(session_path, variant=None, baseline_method='me
     stimlog = trim_to_imaged_trials(stimlog, n_frames, n_samp_isi, n_samp_stim)
 
     # A plain dict of the same arrays: sorting every metric into the table is not "using dF/F" and must not warn.
+    blanked = response_table.DFF_METRICS if (floor is not None and f0_floor_action == 'blank') else ()
     ds = response_table.build_response_table(
         dict(traces.items()), stimlog, n_samp_isi, n_samp_stim, framerate=md['framerate'],
-        equalize_repeats=equalize_repeats)
+        equalize_repeats=equalize_repeats, incomplete=blanked)
     ds = attach_blank_flags(ds, stimlog)
     ds.attrs['additive_level'] = additive_level
+    if floor is not None:
+        # dict.__getitem__: reading F0 is not "using dF/F" (and F0 is the same with and without the floor)
+        ds, floor_info = apply_f0_floor_to_table(ds, dict.__getitem__(traces, 'F0'), floor, f0_floor_action, floor_info)
     context = {'md': md, 's2p': s2p, 'traces': traces, 'stimlog': stimlog,
                'n_samp_isi': n_samp_isi, 'n_samp_stim': n_samp_stim, 'stim_provenance': stim_prov,
                'neuropil': {'subtracted': bool(neuropil_subtract and s2p['Fneu'] is not None),
                             'neucoeff': neucoeff},
-               'additive_level': level_info}
+               'additive_level': level_info, 'f0_floor': floor_info}
     if eye_gate_mode != 'none':
         ds, context['eye_gate'] = _apply_eyepos_gate(
             ds, session_path, stimlog, md['framerate'], eye_gate_mode, eye_gate_kw or {})

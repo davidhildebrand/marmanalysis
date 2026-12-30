@@ -384,10 +384,12 @@ def roi_stats(ds, rois, resolution_umpx, metric='Fzsc', fsi_metric='FdFF', centr
 
 def process_session(session_path, metrics=('FdFF', 'Fzsc'), responsiveness_metric='Fzsc',
                     roi_stats_metric='Fzsc', variant=None, baseline_method='medianbw', additive_level='none',
-                    roi_positions=None):
+                    roi_positions=None, f0_floor=None, f0_floor_action='blank'):
     """Thin image-paradigm driver: a session path -> the per-ROI image statistics, via the shared
     loaders + container (sessionio.build_session_response_table + the image helpers here).
     ``additive_level`` ('none' by default, 'light' or 'full') is the opt-in display-light subtraction.
+    ``f0_floor`` / ``f0_floor_action`` (None by default) are the opt-in floor on F0, which concerns dF/F only
+    (sessionio.build_session_response_table).
     ``roi_positions`` ('nominal' or 'corrected': the resonant-axis sinusoid undone, see
     ``response_matrix.roi_positions_um``; None takes ``response_matrix.ROI_POSITIONS_DEFAULT``) sets what
     'centroid_um' in the per-ROI table holds.
@@ -397,9 +399,10 @@ def process_session(session_path, metrics=('FdFF', 'Fzsc'), responsiveness_metri
     to plots.py -- call those on the returned arrays.
     """
     ds, ctx = sessionio.build_session_response_table(
-        session_path, variant=variant, baseline_method=baseline_method, additive_level=additive_level)
+        session_path, variant=variant, baseline_method=baseline_method, additive_level=additive_level,
+        f0_floor=f0_floor, f0_floor_action=f0_floor_action)
     ds = attach_condition_metadata(ds, build_condition_metadata(ctx['stimlog']))
-    import response_matrix                                        # imported here: response_matrix imports this module
+    import response_matrix                                       # imported here: response_matrix imports this module
     centroids_um, position_info = response_matrix.roi_positions_um(session_path, ctx['s2p'], ctx['md'], roi_positions)
     return {
         'dataset': ds,

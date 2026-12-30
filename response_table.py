@@ -17,6 +17,11 @@ exclusions in an explicit boolean ``excluded`` mask coordinate instead of overwr
 excluded values with NaN. A NaN in a metric variable therefore never means "excluded" and
 never means "forgot to fill" -- both of those are represented explicitly -- which removes the
 class of bug where un-overwritten NaNs are mistaken for excluded trials.
+
+One exception, opt-in and recorded just as explicitly: with a floor on F0 in 'blank' mode
+(``blank_trials_below_f0_floor``) the dF/F of a trial is emptied FOR ONE ROI where that ROI's baseline
+is too low to divide by, and the boolean coordinate ``f0_below_floor`` (roi, condition, repeat) says
+which trials those are. No other metric and no other ROI is touched.
 """
 
 import warnings
@@ -43,7 +48,7 @@ def trial_epochs(n_samp_isi, n_samp_stim):
 
 def build_response_table(traces, stimlog, n_samp_isi, n_samp_stim,
                          condition_coords=None, framerate=None,
-                         acqfr_col='acqfr_stim_i', cond_col='cond', equalize_repeats=False):
+                         acqfr_col='acqfr_stim_i', cond_col='cond', equalize_repeats=False, incomplete=()):
     """Sort full-length fluorescence traces into a trial-aligned xarray Dataset.
 
     Mirrors the windowing in analysis_for_images.py:1604-1667 so results are directly
@@ -67,6 +72,10 @@ def build_response_table(traces, stimlog, n_samp_isi, n_samp_stim,
         coordinate on the ``condition`` dimension so stimulus metadata travels with the data.
     framerate : float, optional
         If given, a ``time_s`` coordinate (seconds relative to stimulus onset) is added.
+    incomplete : iterable of str, optional
+        Metrics that hold NaN ON PURPOSE and are left out of the completeness check. Empty by default.
+        The one use: dF/F computed with the opt-in floor on F0 in 'blank' mode
+        (sessionio.compute_fluorescence_metrics), whose frames below the floor are NaN.
 
     Returns
     -------
@@ -148,17 +157,20 @@ def build_response_table(traces, stimlog, n_samp_isi, n_samp_stim,
     ds = ds.assign_coords(
         excluded=(('condition', 'repeat'), np.zeros((n_conds, n_reps), dtype=bool)))
 
-    assert_complete(ds)
+    assert_complete(ds, incomplete=incomplete)
     return ds
 
 
-def assert_complete(ds):
+def assert_complete(ds, incomplete=()):
     """Raise if any metric cell is NaN. Run before applying exclusions.
 
     This is the structured-array completeness check (analysis_for_images.py:1663-1667):
     after sorting, every (roi, condition, repeat, time) cell must hold a real value.
+    ``incomplete`` names metrics that hold NaN on purpose (see ``build_response_table``) and are not checked.
     """
     for m in ds.data_vars:
+        if m in incomplete:
+            continue
         if bool(ds[m].isnull().any()):
             raise ValueError('Found NaNs in {!r} after building the response table; a trial '
                              'window was not fully filled.'.format(m))
@@ -256,6 +268,50 @@ def check_metric(ds, metric, stacklevel=4):
     it was built with in ``ds.attrs['additive_level']``; a table without it (built straight from traces) is not
     judged."""
     warn_if_dff_without_additive_level(metric, ds.attrs.get('additive_level'), stacklevel=stacklevel)
+
+
+# The floor on F0 (opt-in, OFF by default; DH 2026-12-30: "build the F0 floor as an option, off by default").
+# dF/F = (F - F0) / F0 means nothing where F0 is near zero or negative: it explodes or flips sign (2e7 on dim ROIs of
+# Curly20231103d162355tUTC with nothing subtracted). The trouble starts well above zero, because F0 is only known to
+# within the error of the additive level under it (a few counts), so the floor is a number of counts, not 1 count.
+# ONLY dF/F is concerned: a z-score does not divide by F0, and 'Fzsc', 'F0' and 'Fraw' are never touched.
+#
+# What happens to a trial (DH's question): in 'blank' mode the dF/F of a trial is emptied (NaN) FOR THAT ROI when F0
+# is below the floor at ANY frame of the trial window, the WHOLE trial and not only the frames. A partly blanked
+# trial would be averaged over whatever frames happen to be left, and a baseline that sits at the floor is no more
+# trustworthy one frame later. The reductions here (trial_response, stim_window_response, the ANOVAs, split-half
+# reliability) already skip empty trials ROI by ROI, which is how an excluded trial is handled, so that ROI simply
+# has fewer trials: the other ROIs keep the trial and the ROI keeps its other trials. A condition whose trials are
+# all blanked is empty for that ROI, and an ROI left with too few trials gets NaN from the tests. Which trials were
+# emptied is recorded in the coordinate F0_FLOOR_MASK (roi, condition, repeat), never left to be inferred from NaN.
+# In 'clip' mode nothing is emptied (dF/F was divided by the floor where F0 is below it); the coordinate still marks
+# the trials that hold clipped frames, so they can be left out.
+# ONE ANALYSIS DOES NOT TAKE ROIS ONE BY ONE: noise_correlation.window_residuals keeps a trial only when it is complete
+# for EVERY ROI, so on dF/F with 'blank' a single ROI below the floor removes its trials for all. Drop the ROIs below
+# the floor first there (the per-ROI coordinate ``f0_below_floor_fraction`` that sessionio adds), or use the z-score.
+F0_FLOOR_MASK = 'f0_below_floor'
+F0_FLOOR_ACTIONS = ('blank', 'clip')
+
+
+def blank_trials_below_f0_floor(ds, floor, action='blank', metrics=DFF_METRICS):
+    """Record, and in 'blank' mode empty, the trials of each ROI in which its baseline ``F0`` falls below ``floor``
+    (counts, in the units of the traces) at any frame of the trial window. See the note above. Returns a new Dataset
+    with the boolean coordinate ``f0_below_floor`` (roi, condition, repeat) and ``attrs['f0_floor']`` /
+    ``attrs['f0_floor_action']``; ``ds`` is not modified. Only the dF/F metrics (``metrics``) are emptied."""
+    if action not in F0_FLOOR_ACTIONS:
+        raise ValueError('action must be one of %s, got %r' % (F0_FLOOR_ACTIONS, action))
+    if 'F0' not in ds.data_vars:
+        raise ValueError("the table holds no 'F0': the floor cannot be applied")
+    below = (ds['F0'] < float(floor)).any('time').transpose('roi', 'condition', 'repeat')
+    out = ds.copy()
+    if action == 'blank':
+        for m in metrics:
+            if m in ds.data_vars:
+                out[m] = ds[m].where(~below)
+    out = out.assign_coords({F0_FLOOR_MASK: (('roi', 'condition', 'repeat'), below.values)})
+    out.attrs['f0_floor'] = float(floor)
+    out.attrs['f0_floor_action'] = action
+    return out
 
 
 def _valid(ds, metric):
@@ -628,6 +684,11 @@ def shuffle_condition_labels(ds, seed=0):
         n_roi, _, _, n_t = arr.shape
         flat = arr.reshape(n_roi, n_cond * n_rep, n_t)[:, perm, :]
         out[m] = (('roi', 'condition', 'repeat', 'time'), flat.reshape(n_roi, n_cond, n_rep, n_t))
+    if F0_FLOOR_MASK in ds.coords:
+        # the record of the trials emptied by the F0 floor moves with the trials
+        mask = ds[F0_FLOOR_MASK].transpose('roi', 'condition', 'repeat').values
+        moved = mask.reshape(mask.shape[0], n_cond * n_rep)[:, perm].reshape(mask.shape)
+        out = out.assign_coords({F0_FLOOR_MASK: (('roi', 'condition', 'repeat'), moved)})
     return out
 
 
