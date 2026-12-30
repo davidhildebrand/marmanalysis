@@ -41,6 +41,7 @@ import glob
 import os
 import re
 import sys
+import warnings
 from datetime import datetime, timezone
 from warnings import warn
 
@@ -147,14 +148,77 @@ def header_fields(tif, names=('uniformSampling', 'bidirectional', 'linePhase', '
     return out
 
 
+FILL_FRACTION_ASSUMED = 0.718       # every recording from 2023-05 to 2024-11 whose metadata holds a value has this one
+
+
+@functools.lru_cache(maxsize=64)
+def raw_header_scan(session):
+    """What the raw file's own header says about the line scan, or None when the session folder holds no raw file
+    (or it cannot be read here): fillFractionTemporal, sampleRate, scannerFrequency, pixelBinFactor,
+    uniformSampling. Read once per session and process."""
+    try:
+        return header_fields(raw_file(session), names=('fillFractionTemporal', 'sampleRate', 'scannerFrequency',
+                                                       'pixelBinFactor', 'uniformSampling'))
+    except (FileNotFoundError, ImportError):
+        return None
+
+
+def resolve_fill_fraction(session, md=None, n_px=None):
+    """The temporal fill fraction of a recording and where the number came from: (value, source).
+
+    DH, 2026-12-29: read it from the raw file whenever possible, keep the other approaches as backups, and warn when
+    a backup is used. In this order, first hit wins:
+      1. 'raw file header'   the recording's own header, when the raw file is in the session folder. If the session
+                             metadata holds a different value, that is warned about and the header wins.
+      2. 'metadata'          the session metadata, which is a copy of the header's value made when the metadata was
+                             written (metadata.py), for sessions whose raw file is not here. No warning: same number.
+      3. 'pixel count ...'   BACKUP, with a warning. No value anywhere, but the number of pixels in a line pins it to
+                             within one pixel (fill_fraction_from_pixel_count): the middle of that range. Needs the
+                             sample rate and the scanner frequency (metadata or header).
+      4. 'assumed'           BACKUP, with a warning. FILL_FRACTION_ASSUMED, the value of every recording from 2023-05
+                             to 2024-11 that has one.
+    A fifth approach needs raw frames and is not automatic: measure_fill_fraction reads the fill fraction off the
+    tissue's texture (``--fill_fraction measure`` on the reshape script). It is a check of the header at fine pixels
+    and reads low at 3 um pixels, and wherever raw frames exist the header exists too.
+    ``n_px``: pixels per line, for the pixel count (default: the strip width in the metadata)."""
+    md = sessionio.load_metadata(session) if md is None else md
+    slug = sessionio.session_slug(session)
+    header = raw_header_scan(session) or {}
+    in_md, in_header = md.get('fill_fraction_temporal'), header.get('fillFractionTemporal')
+    if isinstance(in_header, float):
+        if in_md is not None and abs(float(in_md) - in_header) > 1e-6:
+            warn('%s: the raw file header says a temporal fill fraction of %.4f, the session metadata %.4f: using the '
+                 'header' % (slug, in_header, float(in_md)))
+        return float(in_header), 'raw file header'
+    if in_md is not None:
+        return float(in_md), 'metadata'
+    rate = md.get('sample_rate') or header.get('sampleRate')
+    freq = md.get('resonant_scanner_frequency') or header.get('scannerFrequency')
+    bin_factor = md.get('pixel_bin_factor') or header.get('pixelBinFactor') or 1
+    if n_px is None and md.get('strip') is not None:
+        n_px = int(np.asarray(md['strip']['size_px'])[0])
+    if n_px and rate and freq:
+        low, high = fill_fraction_from_pixel_count(n_px, rate, freq, bin_factor)
+        warn('%s: no temporal fill fraction in the raw file header or the session metadata: using %.4f, the middle of '
+             'the range that the %d pixels of a line imply (%.4f to %.4f)' % (slug, 0.5 * (low + high), n_px, low, high))
+        return 0.5 * (low + high), 'pixel count of a line (%.4f to %.4f)' % (low, high)
+    warn('%s: no temporal fill fraction in the raw file header or the session metadata, and no sample rate to work it '
+         'out from the pixel count: using %.3f, the value of every recording from 2023-05 to 2024-11 that has one'
+         % (slug, FILL_FRACTION_ASSUMED))
+    return FILL_FRACTION_ASSUMED, 'assumed'
+
+
 @functools.lru_cache(maxsize=8)
 def scan_settings(session):
-    """The scan parameters that fix the strip geometry. Fill fractions, scanner frequency and strip layout come from
-    the session metadata (metadata.extract_useful_metadata); fields that older metadata files do not hold are read
-    from the raw file header. Cached per session."""
+    """The scan parameters that fix the strip geometry. The temporal fill fraction comes from resolve_fill_fraction
+    (the raw file's header first, see there; ``fill_fraction_source`` says which). Scanner frequency and strip layout
+    come from the session metadata (metadata.extract_useful_metadata); fields that older metadata files do not hold
+    are read from the raw file header. Cached per session."""
     md = sessionio.load_metadata(session)
-    out = {'fill_fraction_temporal': float(md['fill_fraction_temporal']),
-           'fill_fraction_spatial': float(md['fill_fraction_spatial']),
+    f_t, f_source = resolve_fill_fraction(session, md)
+    f_s = md.get('fill_fraction_spatial')
+    out = {'fill_fraction_temporal': float(f_t), 'fill_fraction_source': f_source,
+           'fill_fraction_spatial': float(np.sin(0.5 * np.pi * f_t)) if f_s is None else float(f_s),
            'resonant_scanner_frequency': float(md['resonant_scanner_frequency']),
            'objective_resolution': float(md['objective_resolution']), 'n_strips': int(md['n_strips']),
            'strip_px': np.asarray(md['strip']['size_px'], int), 'strip_um': np.asarray(md['strip']['size_um'], float),
@@ -1291,20 +1355,166 @@ def pooled_falloff(fits):
     return (float(np.median(measured)) if measured else float('nan')), per_seam
 
 
+def register_seams(halves, fill_fraction_temporal, width, yres, gain=None, dark=0.0, row_offsets=None,
+                   min_columns=5, max_overlap=None, min_score=0.9):
+    """Where neighbouring strips sit relative to each other, for strips that OVERLAP, by registering the tissue both
+    show to a fraction of a pixel (built 2026-12-29; DH: "it would be good to optimize the seam overlap calculation
+    rather than simply turning it off").
+
+    Why another method. refine_seams did this before and was biased by -1.6 um, seam_fit (column matching) is right
+    within 0.2 to 0.5 um but needs about 7 um of shared tissue and scatters when it is given few frames, and
+    fit_seams_falloff is steady per seam but disagrees from seam to seam by more than a um. Four things are done
+    differently here, each of which removes a bias that was measured (tmp/seam_register_dev.py, _dev2.py):
+      1. NO FILTER ACROSS COLUMNS. A column is compared by its profile along y only, high-passed along y, with each
+         line parity demeaned on its own. refine_seams high-passed each strip in 2-D on a canvas where the strip ends
+         in the dark level, which left an edge transient exactly in the overlap: the cause of its -1.6 um.
+      2. NO CANVAS. One strip's columns are read at the other strip's raw column positions (the pixel model): a
+         single interpolation between columns half a pixel apart, done in both directions and averaged.
+      3. NOISE CANNOT RAISE THE SCORE. Every correlation is taken between the two ``halves`` (means of different
+         frames) and divided by the columns' own agreement between the halves, pooled over columns before the
+         ratio. A score of 1 means the two strips show the same tissue. Lines are weighted by the inverse of the
+         noise variance that the start-of-sweep ramp implies: the two strips of a seam are dim on OPPOSITE line
+         parities, so for a matched pair of columns one parity is usually clean.
+      4. EVERY CANDIDATE OVERLAP IS JUDGED ON THE SAME COLUMNS: the band of each strip next to the seam, read
+         against the other strip. Comparing "whatever the candidate makes both strips show" rests small candidates
+         on few columns, whose noisier scores win too often: a bias toward small overlaps that grows with noise
+         (-0.4 to -0.7 um at noise SD 0.5 in the first draft). A band only allows overlaps at least as deep as
+         itself, so there are two stages: a shallow band (``min_columns`` columns) over the whole range, then the
+         deepest band the first answer allows, tried within three edge pixels of it.
+
+    What it measured (2026-12-29). Synthetic strips, known overlap of 3 to 8 um: error 0.00 +- 0.12 to 0.34 um at
+    low noise and within 0.3 um at noise SD 0.5, against +0.17 to +0.87 um for column matching (which trusted few
+    seams below 7 um) and -1.6 um for the old refinement. Cadbury20221016d152643tUTC, four independent samples of
+    1,600 frames: 7.03, 6.93, 6.90, 6.88 um at the four seams, repeating within 0.02 to 0.14 um, and the same
+    within 0.2 um in the first, middle and last third of the recording. Column matching gave 7.13, 7.15, 6.99, 6.76
+    on those samples and 7.56, 7.35, 7.24, 6.70 on the 300 frames a reshape used.
+
+    What it cannot do. Strips that only touch or leave a gap share no tissue: the score then falls from the
+    shallowest overlap on, nothing is "found", and the seam comes back NaN (Curly20231103d162355tUTC: no seam found,
+    scores of 0.1). fit_seams_falloff is the estimate for those. Overlaps under about three edge pixels (2 um at
+    1 um pixels) are at its limit.
+
+    ``halves``: (2, n_strips, rows, n_px), frame_halves of RAW frames. ``gain`` (edge_gain) and ``dark``: the
+    start-of-sweep ramp, divided out as in fit_seams. ``row_offsets``: per seam, how many rows the left strip's
+    content sits below the right strip's (fit_seams' value; default none). ``max_overlap``: the largest overlap
+    tried (default a quarter of the strip). ``min_score``: below this the strips are taken not to share tissue.
+    Returns (overlaps, found, fits): overlaps in the units of ``width`` with NaN where nothing was found, ``found``
+    bool per seam, and per seam a dict with the score, the band and the score curves."""
+    halves = np.asarray(halves, np.float64)
+    n_strips, rows, n_px = halves.shape[1:]
+    gain = np.ones((2, n_px)) if gain is None else np.asarray(gain, float)
+    img = halves - dark
+    img[:, :, 0::2] /= gain[0]
+    img[:, :, 1::2] /= gain[1]
+    cell_px = max(4, int(round(12.0 / yres)))
+    img = img - ndimage.gaussian_filter1d(img, max(8.0, 2.5 * cell_px), axis=2, mode='nearest')
+    for parity in (0, 1):                                     # the bright/dim alternation of lines is a parity mean
+        img[:, :, parity::2] -= img[:, :, parity::2].mean(2, keepdims=True)
+    pos = pixel_positions(n_px, fill_fraction_temporal, width)
+    from_edge = 0.5 * width - np.abs(pos)
+    edge_px = float(pixel_sizes(n_px, fill_fraction_temporal, width)[0])
+    step, local = edge_px / 10.0, 3.0 * edge_px
+    max_overlap = 0.25 * width if max_overlap is None else float(max_overlap)
+    inv_var = 1.0 / np.clip(gain, 0.05, None) ** 2            # noise variance of a line once the ramp is divided out
+    k = np.arange(n_px, dtype=float)
+
+    def at(values, x):
+        """columns of ``values`` (..., n_px) read at strip-centred positions x (held at the outermost column)"""
+        idx = np.interp(x, pos, k)
+        i0 = np.clip(np.floor(idx).astype(int), 0, n_px - 2)
+        f = idx - i0
+        return values[..., i0] * (1.0 - f) + values[..., i0 + 1] * f
+
+    def score(a, va, b, vb):
+        """weighted, noise-corrected similarity of matching columns: a, b (2, rows, n); va, vb (2 parities, n)"""
+        cross = rel_a = rel_b = 0.0
+        for p in (0, 1):
+            w = 1.0 / (va[p] + vb[p])
+            a0, a1, b0, b1 = a[0, p::2], a[1, p::2], b[0, p::2], b[1, p::2]
+            cross += 0.5 * np.sum(w * (a0 * b1 + a1 * b0))
+            rel_a += np.sum(w * a0 * a1)
+            rel_b += np.sum(w * b0 * b1)
+        return float(cross / np.sqrt(rel_a * rel_b)) if rel_a > 0 and rel_b > 0 else np.nan
+
+    def peak(tried, values):
+        if not np.isfinite(values).any():
+            return np.nan, np.nan, False
+        j = int(np.nanargmax(values))
+        best, inside = float(tried[j]), 0 < j < len(tried) - 1
+        if inside:
+            denom = values[j - 1] - 2 * values[j] + values[j + 1]
+            best += float(step * 0.5 * (values[j - 1] - values[j + 1]) / denom) if denom < 0 else 0.0
+        return best, float(values[j]), inside
+
+    band1 = float(np.sort(from_edge[pos > 0])[min(min_columns, n_px // 4) - 1]) + 1e-9
+    row_offsets = np.zeros(n_strips - 1) if row_offsets is None else np.asarray(row_offsets, float)
+    overlaps, found, fits = [], [], []
+    for i in range(n_strips - 1):
+        dy = float(row_offsets[i]) if np.isfinite(row_offsets[i]) else 0.0
+        left = shift_rows(img[:, i], -dy)                     # left row r + dy matches right row r
+        m = int(6 + np.ceil(abs(dy)))
+        m += m % 2                                            # keep the line parity of row 0
+        left, right = left[:, m:rows - m], img[:, i + 1][:, m:rows - m]
+        # Moved by an odd number of rows, the left strip's even lines sit on odd rows.
+        inv_left = inv_var[::-1] if int(round(dy)) % 2 else inv_var
+
+        def curve(band, lo, hi):
+            A = np.flatnonzero((pos > 0) & (from_edge <= band))   # the left strip's band at its right edge
+            B = np.flatnonzero((pos < 0) & (from_edge <= band))   # the right strip's band at its left edge
+            tried = np.arange(lo, hi + 0.5 * step, step)
+            values = np.empty(len(tried))
+            for j, ov in enumerate(tried):
+                spacing = width - ov
+                xa, xb = pos[A] - spacing, pos[B] + spacing       # where the band columns sit in the other strip
+                s1 = score(left[..., A], inv_left[:, A], at(right, xa), at(inv_var, xa))
+                s2 = score(at(left, xb), at(inv_left, xb), right[..., B], inv_var[:, B])
+                values[j] = 0.5 * (s1 + s2)
+            return tried, values, len(A)
+
+        tried, values, n_cols = curve(band1, band1, max_overlap)
+        best, value, inside = peak(tried, values)
+        fit = {'overlap': best, 'score': value, 'found': bool(inside and value >= min_score), 'band': band1,
+               'columns': n_cols, 'curve': (tried, values), 'stage': 1, 'dy': dy}
+        if fit['found']:
+            band2 = max(band1, best - local)
+            if band2 > band1 + 1e-6:
+                tried2, values2, n2 = curve(band2, band2, min(max_overlap, best + local))
+                best2, value2, inside2 = peak(tried2, values2)
+                if inside2 and value2 >= min_score:
+                    fit.update(overlap=best2, score=value2, band=band2, columns=n2, curve2=(tried2, values2), stage=2)
+        overlaps.append(fit['overlap'] if fit['found'] else np.nan)
+        found.append(fit['found'])
+        fits.append(fit)
+    return np.array(overlaps), np.array(found, bool), fits
+
+
+SEAM_FRAMES = 1600        # raw frames read for the seam estimates that take two halves ('falloff', 'register', 'auto')
+
+
 def plan_session(session, mean_strips=None, mode='crossfade', seam='fit', pixel=None, min_agreement=0.7,
                  on_disagreement='warn', n_frames=300, subpixel=True, ramp='select', dark=None,
                  fill_fraction='header', ramp_threshold=RAMP_THRESHOLD, refine=False):
-    """The stitch plan for a session. ``seam``: 'fit' measures every seam from the data by matching the columns the
-    two strips share (already to a fraction of a pixel), 'falloff' measures ONE overlap for all seams from the
-    fall-off of texture similarity with distance, which also works for strips that only touch or leave a gap
-    (fit_seams_falloff and pooled_falloff; reads raw frames from the session), 'nominal' takes the header's layout
-    (no overlap), a number is an overlap in um used for every seam (negative: a gap). ``subpixel=False`` rounds the
-    measured positions to whole output pixels and rows.
+    """The stitch plan for a session. Every ``seam`` method but 'nominal' and a number MEASURES the seams from this
+    recording's own frames; none uses the overlap that was set by hand (DH, 2026-12-29: that one "was estimated by
+    eye but not very carefully set").
+      'fit'       (default) every seam by matching the columns the two strips share (seam_fit). Needs about 7 um of
+                  shared tissue; reads high by 0.2 to 0.5 um and scatters by as much on the 300 frames used here.
+      'register'  every seam by registering the shared tissue to a fraction of a pixel (register_seams, built
+                  2026-12-29): unbiased on synthetic strips for overlaps of 3 um and more, and the four seams of
+                  Cadbury20221016d152643tUTC come out at 6.9 to 7.0 um, repeating within 0.14 um. A seam where no
+                  shared tissue is found takes the median of the others, with a warning. Reads SEAM_FRAMES raw frames.
+      'falloff'   ONE overlap for all seams from the fall-off of texture similarity with distance, which also works
+                  for strips that only touch or leave a gap (fit_seams_falloff and pooled_falloff). Reads raw frames.
+      'auto'      'register' where the strips share tissue, and 'falloff' when no seam does. The one setting that
+                  fits every strip layout so far. ``info['seam_method']`` says which of the two was used.
+      'nominal'   the header's layout (no overlap).
+      a number    an overlap in um used for every seam (negative: a gap).
+    ``subpixel=False`` rounds the measured positions to whole output pixels and rows.
     ``refine``: OFF by default since 2026-12-29. True moves each seam found by 'fit' to where its two copies agree
     best (refine_seams). That step was the default until then and is BIASED: on synthetic strips with a known overlap
-    of 7 to 8 um it lands 1.6 um too low while the column matching itself is right within 0.3 um
-    (tmp/seam_estimators_synthetic.py), and on Cadbury20221016d152643tUTC it moved the seams from 6.9 to 7.2 um
-    (which the fall-off method and the 12 pixels cut by hand, 7.0 um, both confirm) down to 5.1 to 6.0 um.
+    of 7 to 8 um it lands 1.6 um too low (tmp/seam_estimators_synthetic.py), and on Cadbury20221016d152643tUTC it
+    moved the seams from about 7 um, which column matching, the fall-off method and the registration all measure,
+    down to 5.0 to 5.7 um. register_seams is the unbiased version of the same idea.
     ``pixel``: the canvas pixel size along x (default:
     the pixel size along y, so that pixels are square). ``ramp``: what the stitched movie does about the
     start-of-sweep brightness ramp, 'select' (default: never rescale, take the full-brightness copy where there is
@@ -1312,14 +1522,15 @@ def plan_session(session, mean_strips=None, mode='crossfade', seam='fit', pixel=
     counts as dimmed), 'correct' (flat-field every frame), or 'none'. The ramp is MEASURED in every mode, because the
     seams cannot be found without it. That measurement only touches the mean image used to place the strips.
     ``fill_fraction``: the temporal fill fraction of the sinusoid model. 'header' (default) is the recording's own
-    value, 'measure' takes it from the texture of raw frames (measure_fill_fraction: a check at fine pixels, not
-    reliable at 3 um pixels), a number is used as given.
+    value, read from the raw file's header whenever the file is here, with the backups and their warnings of
+    resolve_fill_fraction; 'measure' takes it from the texture of raw frames (measure_fill_fraction: a check at fine
+    pixels, not reliable at 3 um pixels), a number is used as given.
     Returns (plan, info)."""
     s = scan_settings(session)
     w = int(s['strip_px'][0])
     width, yres, f_header = float(s['strip_um'][0]), float(s['resolution_umpx'][1]), float(s['fill_fraction_temporal'])
     if fill_fraction is None or fill_fraction == 'header':
-        f_t, f_source = f_header, 'header'
+        f_t, f_source = f_header, s['fill_fraction_source']       # 'raw file header' whenever the raw file is here
     elif fill_fraction == 'measure':
         f_t, f_source = measure_fill_fraction(session, max(n_frames, 400))['fill_fraction'], 'measured from the texture'
     else:
@@ -1333,21 +1544,54 @@ def plan_session(session, mean_strips=None, mode='crossfade', seam='fit', pixel=
     dark = dark_level(session) if dark is None else float(dark)
     gain = edge_gain(mean_strips, dark)
     fits, trusted = None, None
+    seam_method = seam if isinstance(seam, str) else 'given'
     if seam == 'fit':
         overlaps, rows, fits, trusted = fit_seams(mean_strips, f_t, width, yres, gain=gain, dark=dark)
-    elif seam == 'falloff':
-        halves = frame_halves(read_strips(session, max(n_frames, 1600)))
-        per_seam, rows, fits = fit_seams_falloff(halves, f_t, width, yres, gain=gain, dark=dark)
-        pooled, _ = pooled_falloff(fits)
-        trusted = np.isfinite(per_seam)
-        if not np.isfinite(pooled):
-            warn('the fall-off seam estimate failed at every seam: using the header layout (an overlap of 0)')
-            pooled = 0.0
-        overlaps = np.full(n - 1, pooled)
-        # A row offset is believed only where the two strips show the same tissue (similarity near 1 across the
-        # seam). Where they leave a gap the best row offset is a weak maximum and came out inconsistent from seam to
-        # seam on Curly20231103d162355tUTC, so the header's value (none) stands.
-        rows = np.array([r if f['peak'] is not None and f['peak'] >= 0.8 else 0.0 for r, f in zip(rows, fits)])
+    elif seam in ('falloff', 'register', 'auto'):
+        halves = frame_halves(read_strips(session, max(n_frames, SEAM_FRAMES)))
+        found = np.zeros(n - 1, bool)
+        if seam in ('register', 'auto'):
+            # Registration of the shared tissue (register_seams). The row offset comes from the column matching,
+            # which measures it wherever the strips share columns; its warning about seams it cannot fit is not
+            # this method's to give.
+            mean_halves = halves.mean(0)
+            seam_gain = edge_gain(mean_halves, dark)
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                _, rows_fit, _, rows_ok = fit_seams(mean_halves, f_t, width, yres, gain=seam_gain, dark=dark)
+            rows = np.where(rows_ok, rows_fit, 0.0)
+            per_seam, found, fits = register_seams(halves, f_t, width, yres, gain=seam_gain, dark=dark, row_offsets=rows)
+            trusted = found
+            if found.all():
+                overlaps = per_seam
+            elif found.any():
+                fill = float(np.median(per_seam[found]))
+                warn('registration found no shared tissue at seam(s) %s (score %s): using the median of the other '
+                     'seams, %.2f, there' % (', '.join('%d|%d' % (i, i + 1) for i in np.flatnonzero(~found)),
+                                             ', '.join('%.2f' % fits[i]['score'] for i in np.flatnonzero(~found)), fill))
+                overlaps = np.where(found, per_seam, fill)
+            elif seam == 'register':
+                warn('registration found no shared tissue at any seam (scores %s): the strips touch or leave a gap. '
+                     "Using the header layout (an overlap of 0). seam='auto' or 'falloff' measures such seams."
+                     % ', '.join('%.2f' % f['score'] for f in fits))
+                overlaps = np.zeros(n - 1)
+        if seam == 'falloff' or (seam == 'auto' and not found.any()):
+            # No tissue shared (or 'falloff' asked for): ONE overlap for all seams from the fall-off of similarity.
+            per_seam, rows, fits = fit_seams_falloff(halves, f_t, width, yres, gain=gain, dark=dark)
+            pooled, _ = pooled_falloff(fits)
+            trusted = np.isfinite(per_seam)
+            if not np.isfinite(pooled):
+                warn('the fall-off seam estimate failed at every seam: using the header layout (an overlap of 0)')
+                pooled = 0.0
+            overlaps = np.full(n - 1, pooled)
+            # A row offset is believed only where the two strips show the same tissue (similarity near 1 across the
+            # seam). Where they leave a gap the best row offset is a weak maximum and came out inconsistent from
+            # seam to seam on Curly20231103d162355tUTC, so the header's value (none) stands.
+            rows = np.array([r if f['peak'] is not None and f['peak'] >= 0.8 else 0.0 for r, f in zip(rows, fits)])
+        if seam == 'falloff' or (seam == 'auto' and not found.any()):
+            seam_method = 'falloff'
+        else:
+            seam_method = 'register' if found.any() else 'header'
     else:
         overlaps = np.full(n - 1, 0.0 if seam == 'nominal' else float(seam))
         rows = np.zeros(n - 1)
@@ -1359,6 +1603,7 @@ def plan_session(session, mean_strips=None, mode='crossfade', seam='fit', pixel=
     agreement = overlap_agreement(mean_strips, plan)
     bad = check_overlap_agreement(agreement, mode, min_agreement, on_disagreement)
     return plan, {'settings': s, 'mean_strips': mean_strips, 'fits': fits, 'trusted': trusted, 'agreement': agreement,
+                  'seam_method': seam_method,
                   'disagree': bad, 'line_offset': line_offset, 'gain': gain, 'dark': dark, 'ramp': ramp,
                   'fill_fraction_temporal': float(f_t), 'fill_fraction_source': f_source,
                   'fill_fraction_header': f_header,
@@ -1561,9 +1806,6 @@ def cut_and_butt(mean_strips, overlap_px):
 # positions were then taken as column x nominal pixel size, which is wrong by up to 9.4% of the half strip width and
 # periodic with the strip. The functions below give the true x of every plane column, so that positions of EXISTING
 # ROIs can be corrected without touching the movie or the extraction. The slow (y) axis needs nothing.
-FILL_FRACTION_ASSUMED = 0.718       # every recording from 2023-05 to 2024-11 whose metadata holds a value has this one
-
-
 def cut_and_butt_columns(n_strips, n_px, overlap_px):
     """For every column of a plane made by ``reshape_mrois_to_planes.py --overlap N`` (N raw pixels cut per seam, half
     from each strip, the rest butted together): the strip it came from and its RAW pixel index within that strip.
@@ -1629,7 +1871,8 @@ def plane_geometry(session, ops, overlaps_um=None, md=None, layout=None):
     measured seam, see fit_seams).
 
     Two things older metadata files do not hold are filled in, and the returned dict says from where:
-      fill fraction     metadata, else the raw file's header, else FILL_FRACTION_ASSUMED (with a warning)
+      fill fraction     the raw file's header when the file is here, else the metadata's copy of it, else from the
+                        pixel count of a line or FILL_FRACTION_ASSUMED, both with a warning (resolve_fill_fraction)
       uniform sampling  metadata, else the raw file's header, else assumed True: no session checked so far differs
     The sinusoid can be confirmed from the ROIs themselves, with no raw file: see roi_shape_check.
 
@@ -1682,32 +1925,11 @@ def plane_geometry(session, ops, overlaps_um=None, md=None, layout=None):
         raise ValueError('%s: the movie %s names %d px per seam, but its width of %d columns means %d'
                          % (sessionio.session_slug(session), source, int(named.group(1)), lx, overlap_px))
 
-    header = None
-
-    def from_header(name):
-        nonlocal header
-        if header is None:
-            try:
-                header = header_fields(raw_file(session), names=('uniformSampling', 'fillFractionTemporal'))
-            except FileNotFoundError:
-                header = {}
-        return header.get(name)
-
-    f_t, f_source = md.get('fill_fraction_temporal'), 'metadata'
-    if f_t is None:
-        f_t, f_source = from_header('fillFractionTemporal'), 'raw file header'
-    if f_t is None and md.get('sample_rate') and md.get('resonant_scanner_frequency'):
-        # No value anywhere, but the pixel count of a line pins it to within one pixel: the middle of that range.
-        low, high = fill_fraction_from_pixel_count(w, md['sample_rate'], md['resonant_scanner_frequency'],
-                                                   md.get('pixel_bin_factor') or 1)
-        f_t, f_source = 0.5 * (low + high), 'pixel count of a line (%.4f to %.4f)' % (low, high)
-    if f_t is None:
-        f_t, f_source = FILL_FRACTION_ASSUMED, 'assumed'
-        warn('%s: no temporal fill fraction in the metadata and no raw file here: using %.3f, the value of every '
-             'recording from 2023-05 to 2024-11 that has one' % (sessionio.session_slug(session), f_t))
+    # The raw file's header first, then the metadata's copy of it, then the backups, which warn (resolve_fill_fraction).
+    f_t, f_source = resolve_fill_fraction(session, md, n_px=w)
     uniform, u_source = md.get('uniform_sampling'), 'metadata'
     if uniform is None:
-        uniform, u_source = from_header('uniformSampling'), 'raw file header'
+        uniform, u_source = (raw_header_scan(session) or {}).get('uniformSampling'), 'raw file header'
     if uniform is None:
         uniform, u_source = True, 'assumed'
 
@@ -1903,12 +2125,22 @@ def stitch_report(session, mode='crossfade', seam='fit', n_frames=300, min_agree
     print('stitched plane: %d x %d px of %.2f um = %.1f um wide (cut-and-butt with %d px per seam: %d px, nominally %.1f um)'
           % (new.shape[0], new.shape[1], plan['pixel'], new.shape[1] * plan['pixel'], old_overlap_px, old.shape[1],
              old.shape[1] * width / w))
+    print('   seams measured by: %s' % info['seam_method'])
     for i, a in enumerate(info['agreement']):
         fit = info['fits'][i] if info['fits'] else None
+        if fit is None:
+            detail = ''
+        elif 'n_pairs' in fit:                                   # column matching (fit_seams)
+            detail = ' (%d matched column pairs, scatter %.2f px, %s)' % (
+                fit['n_pairs'], fit['misfit'], 'trusted' if info['trusted'][i] else 'NOT trusted, filled in')
+        elif 'score' in fit:                                     # registration (register_seams)
+            detail = ' (registration score %.2f on %d columns, %s)' % (
+                fit['score'], fit['columns'], 'found' if fit['found'] else 'NO shared tissue found, filled in')
+        else:                                                    # fall-off (fit_seams_falloff): one value for all seams
+            detail = ' (fall-off, this seam alone %.2f um, largest similarity across it %s)' % (
+                fit['overlap'], 'n/a' if fit['peak'] is None else '%.2f' % fit['peak'])
         print('   seam %d|%d: overlap %6.2f um, row offset %+.2f%s | overlap spans %d columns, the two copies correlate %s'
-              % (i, i + 1, plan['overlaps'][i], plan['row_shift'][i + 1] - plan['row_shift'][i],
-                 '' if fit is None else ' (%d matched column pairs, scatter %.2f px, %s)' % (
-                     fit['n_pairs'], fit['misfit'], 'trusted' if info['trusted'][i] else 'NOT trusted, filled in'),
+              % (i, i + 1, plan['overlaps'][i], plan['row_shift'][i + 1] - plan['row_shift'][i], detail,
                  a['columns'], 'n/a' if not np.isfinite(a['r']) else '%.2f (even lines %.2f, odd %.2f)' % (a['r'], a['r_even'], a['r_odd'])))
     if info['gain'] is not None:
         g = info['gain']
@@ -1959,7 +2191,10 @@ def main():
     ap.add_argument('--stitch', action='store_true', help='plan and show the stitching instead of the geometry report')
     ap.add_argument('--overlap-mode', default='crossfade', choices=OVERLAP_MODES,
                     help='how the two copies of the tissue in an overlap are combined (see overlap_weights)')
-    ap.add_argument('--seam', default='fit', help="'fit' (measure every seam), 'nominal' (header layout), or an overlap in um")
+    ap.add_argument('--seam', default='fit',
+                    help="'fit' (match shared columns), 'register' (register the shared tissue), 'falloff' (one overlap "
+                         "from the fall-off of similarity; also for strips that touch), 'auto' (register, else falloff), "
+                         "'nominal' (header layout), or an overlap in um")
     ap.add_argument('--no-subpixel', action='store_true', help='round seam positions and row offsets to whole pixels')
     ap.add_argument('--min-agreement', type=float, default=0.7,
                     help='lowest correlation between the two copies in an overlap before a blending mode complains')

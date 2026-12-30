@@ -372,6 +372,53 @@ def test_refining_a_seam_by_agreement_is_biased_and_off_by_default():
     assert abs(np.mean(errors['matched'])) < 0.6 and np.mean(errors['refined']) < -1.0
 
 
+@pytest.mark.parametrize('overlap', [8.0, 5.0, 3.0])
+def test_registration_places_overlapping_strips_without_the_bias_of_the_old_refinement(overlap):
+    """register_seams (2026-12-29): the unbiased version of "move the seam to where the two copies agree". On strips
+    with a known overlap it is right within a few tenths of a um where refine_seams lands 1.6 um too low, and it
+    works down to 3 um of shared tissue, where column matching trusts nothing."""
+    errors, scores = [], []
+    for seed in range(4):
+        halves, width, dark = noisy_halves(np.random.default_rng(80 + seed), overlap)
+        gain = mg.edge_gain(halves.mean(0), dark)
+        overlaps, found, fits = mg.register_seams(halves, F, width, 1.0, gain=gain, dark=dark)
+        assert overlaps.shape == (2,) and found.dtype == bool and len(fits) == 2
+        errors.extend((overlaps - overlap)[found])
+        scores.extend(f['score'] for f in fits)
+    assert len(errors) >= 7                                              # found at (nearly) every seam
+    assert abs(np.mean(errors)) < 0.3 and np.max(np.abs(errors)) < 1.2
+    assert 0.97 < np.mean(scores) < 1.03                                 # 1 = the two strips show the same tissue
+
+
+@pytest.mark.parametrize('overlap', [0.0, -4.0])
+def test_registration_finds_nothing_where_strips_touch_or_leave_a_gap(overlap):
+    """No shared tissue: the score falls from the shallowest overlap on, so no seam is "found" and it comes back NaN,
+    which is what sends plan_session(seam='auto') to the fall-off estimate."""
+    halves, width, dark = noisy_halves(np.random.default_rng(90), overlap)
+    gain = mg.edge_gain(halves.mean(0), dark)
+    overlaps, found, fits = mg.register_seams(halves, F, width, 1.0, gain=gain, dark=dark)
+    assert not found.any() and np.isnan(overlaps).all()
+    assert all(f['score'] < 0.99 for f in fits)
+
+
+@pytest.mark.parametrize('overlap, method', [(7.0, 'register'), (-4.0, 'falloff')])
+def test_seam_auto_registers_shared_tissue_and_falls_back_on_the_fall_off(monkeypatch, overlap, method):
+    """plan_session(seam='auto'): registration where the strips share tissue, the fall-off estimate where none do."""
+    halves, width, dark = noisy_halves(np.random.default_rng(95), overlap)
+    settings = {'strip_px': np.array([N, halves.shape[2]]), 'strip_um': np.array([width, float(halves.shape[2])]),
+                'resolution_umpx': np.array([1.0, 1.0]), 'fill_fraction_temporal': F, 'fill_fraction_source': 'test'}
+    monkeypatch.setattr(mg, 'scan_settings', lambda session: settings)
+    monkeypatch.setattr(mg, 'read_strips', lambda session, n_frames=300, **kw: halves)   # two "frames": the two halves
+    plan, info = mg.plan_session('nowhere', halves.mean(0), seam='auto', dark=dark, on_disagreement='ignore')
+    assert info['seam_method'] == method
+    assert np.all(np.abs(plan['overlaps'] - overlap) < (0.6 if method == 'register' else 3.0))
+    if method == 'falloff':
+        assert np.ptp(plan['overlaps']) == 0                             # one value for all seams
+        with pytest.warns(UserWarning, match='no shared tissue at any seam'):
+            plan, info = mg.plan_session('nowhere', halves.mean(0), seam='register', dark=dark, on_disagreement='ignore')
+        assert info['seam_method'] == 'header' and np.all(plan['overlaps'] == 0)
+
+
 def test_frame_halves_and_fill_fraction_from_the_pixel_count():
     frames = np.arange(24, dtype=float).reshape(6, 2, 2)
     halves = mg.frame_halves(frames)

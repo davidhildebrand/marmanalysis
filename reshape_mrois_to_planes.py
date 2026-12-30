@@ -61,21 +61,28 @@ parser.add_argument('--ramp_threshold', type=float, default=0.9,
                     help="With --ramp lines or drop: a sample counts as dimmed when it kept less than this share of "
                          "full brightness. [optional, default: 0.9]")
 parser.add_argument('--seam', default='fit',
-                    help="With --undistort: where neighbouring strips sit. 'fit' measures every seam by matching the "
-                         "columns the two strips share (needs strips that overlap; a seam it cannot measure gets the "
-                         "header layout); 'falloff' measures ONE overlap for all seams from how fast the tissue's "
-                         "texture loses its similarity with distance, which also works for strips that only touch or "
-                         "leave a gap; 'nominal' uses the header layout; a number is an overlap in um for every seam "
-                         "(negative: a gap). [optional, default: fit]")
+                    help="With --undistort: where neighbouring strips sit. Every method but 'nominal' and a number "
+                         "measures the seams from this recording's own frames. 'fit' measures every seam by matching "
+                         "the columns the two strips share (needs strips that overlap; a seam it cannot measure gets "
+                         "the header layout); 'register' measures every seam by registering the tissue both strips "
+                         "show to a fraction of a pixel (unbiased where 'fit' reads 0.2 to 0.5 um high; needs strips "
+                         "that overlap by about 3 raw pixels or more); 'falloff' measures ONE overlap for all seams "
+                         "from how fast the tissue's texture loses its similarity with distance, which also works for "
+                         "strips that only touch or leave a gap; 'auto' is 'register' where the strips share tissue "
+                         "and 'falloff' where none do, so it fits every strip layout; 'nominal' uses the header "
+                         "layout; a number is an overlap in um for every seam (negative: a gap). The *_stitch.json "
+                         "records the method used and what it measured. [optional, default: fit]")
 parser.add_argument('--refine_seams', action='store_true',
                     help="With --undistort --seam fit: move each seam to where its two copies agree best. This was "
                          "done by default until 2026-12-29 and is biased (it lands 1.6 um too low on synthetic strips "
                          "with a known overlap), so it is off unless asked for. [optional]")
 parser.add_argument('--fill_fraction', default='header',
                     help="With --undistort: the temporal fill fraction of the resonant sweep, which sets the shape of "
-                         "the sinusoid that is undone. 'header' is the recording's own value; 'measure' takes it from "
-                         "the texture of raw frames (a check at fine pixels, not reliable at 3 um pixels); a number "
-                         "is used as given. [optional, default: header]")
+                         "the sinusoid that is undone. 'header' is the recording's own value, read from the raw file's "
+                         "header (if the header has none, the session metadata, then the pixel count of a line, then "
+                         "0.718, the last two with a warning); 'measure' takes it from the texture of raw frames (a "
+                         "check at fine pixels, not reliable at 3 um pixels); a number is used as given. The "
+                         "*_stitch.json records the value and where it came from. [optional, default: header]")
 parser.add_argument('--canvas_pixel_um', type=float, default=None,
                     help="With --undistort: the pixel size of the saved movie ALONG X, in um. Default: the pixel size "
                          "along y, so that pixels are square. A smaller value keeps the fine sampling the resonant "
@@ -233,7 +240,7 @@ def plan_undistort(mean_strips):
     """The stitch plan for --undistort from the mean of raw strips sampled across the recording (n_strips, rows, px).
     Also puts what was found into md['stitch'] and writes it to *_stitch.json."""
     import mroi_geometry
-    seam = opts.seam if opts.seam in ('fit', 'falloff', 'nominal') else float(opts.seam)
+    seam = opts.seam if opts.seam in ('fit', 'register', 'falloff', 'auto', 'nominal') else float(opts.seam)
     fill_fraction = opts.fill_fraction if opts.fill_fraction in ('header', 'measure') else float(opts.fill_fraction)
     plan, stitch_info = mroi_geometry.plan_session(source_path, mean_strips, mode=opts.overlap_mode, seam=seam,
                                                    pixel=opts.canvas_pixel_um, min_agreement=opts.min_agreement,
@@ -257,10 +264,16 @@ def plan_undistort(mean_strips):
                     'fill_fraction_source': stitch_info['fill_fraction_source'],
                     'fill_fraction_header': stitch_info['fill_fraction_header'],
                     'agreement': [a['r'] for a in stitch_info['agreement']]}
-    if seam == 'falloff' and stitch_info['fits']:
+    # Which estimate placed the strips ('auto' resolves to 'register' or 'falloff'), and what it measured per seam.
+    md['stitch']['seam_method'] = stitch_info['seam_method']
+    if stitch_info['seam_method'] == 'falloff' and stitch_info['fits']:
         md['stitch']['falloff_overlap_per_seam_um'] = [float(f['overlap']) for f in stitch_info['fits']]
         md['stitch']['falloff_peak_similarity'] = [None if f['peak'] is None else float(f['peak'])
                                                     for f in stitch_info['fits']]
+    elif seam in ('register', 'auto') and stitch_info['fits']:
+        md['stitch']['register_overlap_per_seam_um'] = [float(f['overlap']) for f in stitch_info['fits']]
+        md['stitch']['register_score'] = [float(f['score']) for f in stitch_info['fits']]
+        md['stitch']['register_found'] = [bool(f['found']) for f in stitch_info['fits']]
     with open(source_path + os.path.sep + source_name + '_preprocd_' + preproc_tag + '_stitch.json', 'w') as sjf:
         json.dump(md['stitch'], sjf, indent=4, sort_keys=True)
     return plan

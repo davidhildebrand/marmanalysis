@@ -149,6 +149,37 @@ def test_plane_geometry_strip_layout_and_what_it_fills_in(tmp_path):
     np.testing.assert_allclose(even['dx_um'], WIDTH / N_PX)
 
 
+def test_fill_fraction_is_read_from_the_raw_file_first_and_backups_warn(tmp_path, monkeypatch):
+    """DH 2026-12-29: the raw file's header whenever the file is here, the metadata's copy of it otherwise, and the
+    two backups (pixel count of a line, assumed value) only with a warning."""
+    import warnings
+    session = str(tmp_path / 'Animal' / '20240101d' / '120000tUTC_SP_test')
+    os.makedirs(session)
+    md = fake_md(3)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')                                              # none of these may warn
+        assert mg.resolve_fill_fraction(session, md) == (FILL, 'metadata')          # no raw file in the session folder
+        monkeypatch.setattr(mg, 'raw_header_scan', lambda s: {'fillFractionTemporal': FILL})
+        assert mg.resolve_fill_fraction(session, md) == (FILL, 'raw file header')
+        assert mg.resolve_fill_fraction(session, {**md, 'fill_fraction_temporal': None}) == (FILL, 'raw file header')
+        assert mg.plane_geometry(session, fake_ops(3, N_PX, 2), md=md)['fill_fraction_source'] == 'raw file header'
+    monkeypatch.setattr(mg, 'raw_header_scan', lambda s: {'fillFractionTemporal': 0.70})
+    with pytest.warns(UserWarning, match='using the header'):                       # header and metadata disagree
+        assert mg.resolve_fill_fraction(session, md) == (0.70, 'raw file header')
+    monkeypatch.setattr(mg, 'raw_header_scan', lambda s: None)
+    old = {**md, 'fill_fraction_temporal': None, 'sample_rate': 4870870.0, 'resonant_scanner_frequency': 12027.4}
+    with pytest.warns(UserWarning, match='pixels of a line'):                       # backup 1: the pixel count
+        value, source = mg.resolve_fill_fraction(session, old)
+    assert 0.7210 < value < 0.7260 and source.startswith('pixel count of a line')
+    monkeypatch.setattr(mg, 'raw_header_scan', lambda s: {'fillFractionTemporal': None, 'sampleRate': 4870870.0,
+                                                          'scannerFrequency': 12027.4, 'pixelBinFactor': 1.0})
+    with pytest.warns(UserWarning, match='pixels of a line'):                       # the same from a header without it
+        assert mg.resolve_fill_fraction(session, {**md, 'fill_fraction_temporal': None})[1].startswith('pixel count')
+    monkeypatch.setattr(mg, 'raw_header_scan', lambda s: None)
+    with pytest.warns(UserWarning, match='no temporal fill fraction'):              # backup 2: the assumed value
+        assert mg.resolve_fill_fraction(session, {**md, 'fill_fraction_temporal': None}) == (mg.FILL_FRACTION_ASSUMED, 'assumed')
+
+
 def test_strips_that_overlap_are_butted_where_the_cut_was(tmp_path):
     """Recordings whose metadata says the strips overlap (before the 2023-05-05 fix): the header's edge-to-edge layout
     is known not to hold, and the cut was chosen to remove what the strips showed twice. The kept columns are then
