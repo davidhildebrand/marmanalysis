@@ -1491,22 +1491,34 @@ def register_seams(halves, fill_fraction_temporal, width, yres, gain=None, dark=
 SEAM_FRAMES = 1600        # raw frames read for the seam estimates that take two halves ('falloff', 'register', 'auto')
 
 
-def plan_session(session, mean_strips=None, mode='crossfade', seam='fit', pixel=None, min_agreement=0.7,
+def plan_session(session, mean_strips=None, mode='crossfade', seam='auto', pixel=None, min_agreement=0.7,
                  on_disagreement='warn', n_frames=300, subpixel=True, ramp='select', dark=None,
                  fill_fraction='header', ramp_threshold=RAMP_THRESHOLD, refine=False):
     """The stitch plan for a session. Every ``seam`` method but 'nominal' and a number MEASURES the seams from this
     recording's own frames; none uses the overlap that was set by hand (DH, 2026-12-29: that one "was estimated by
-    eye but not very carefully set").
-      'fit'       (default) every seam by matching the columns the two strips share (seam_fit). Needs about 7 um of
-                  shared tissue; reads high by 0.2 to 0.5 um and scatters by as much on the 300 frames used here.
+    eye but not very carefully set"). All of them work on MEAN images of raw frames sampled over the whole recording,
+    never on single frames: 'fit' on the mean of ``n_frames`` (300) frames, the others on the two means of the even
+    and of the odd frames of SEAM_FRAMES (1,600) frames (frame_halves), whose noise is independent.
+      'auto'      (default since 2026-12-29, DH's decision) ONE RULE FOR EVERY RECORDING: the seams are registered
+                  ('register'), and a recording in which no seam shows shared tissue (registration score under 0.9 at
+                  every seam: strips that only touch or leave a gap) gets the one spacing of 'falloff'.
+                  ``info['seam_method']`` and the movie's *_stitch.json say which of the two a recording got.
+                  For a methods section: "The offset between neighboring strips was measured in each recording from
+                  two independent mean images (even and odd frames of 1,600 raw frames sampled across the recording).
+                  Where neighboring strips imaged the same tissue, their overlap was the offset that maximized the
+                  noise-corrected correlation between the columns of the two strips next to the seam. In recordings
+                  whose strips shared no tissue (peak correlation below 0.9 at every seam), one spacing for all seams
+                  was taken from how the similarity of columns declines with their distance within a strip: the
+                  spacing at which columns on opposite sides of a seam are as similar as that decline predicts."
       'register'  every seam by registering the shared tissue to a fraction of a pixel (register_seams, built
                   2026-12-29): unbiased on synthetic strips for overlaps of 3 um and more, and the four seams of
                   Cadbury20221016d152643tUTC come out at 6.9 to 7.0 um, repeating within 0.14 um. A seam where no
                   shared tissue is found takes the median of the others, with a warning. Reads SEAM_FRAMES raw frames.
       'falloff'   ONE overlap for all seams from the fall-off of texture similarity with distance, which also works
                   for strips that only touch or leave a gap (fit_seams_falloff and pooled_falloff). Reads raw frames.
-      'auto'      'register' where the strips share tissue, and 'falloff' when no seam does. The one setting that
-                  fits every strip layout so far. ``info['seam_method']`` says which of the two was used.
+      'fit'       (the default until 2026-12-29) every seam by matching the columns the two strips share (seam_fit).
+                  Needs about 7 um of shared tissue; reads high by 0.2 to 0.5 um and scatters by as much on the 300
+                  frames used here.
       'nominal'   the header's layout (no overlap).
       a number    an overlap in um used for every seam (negative: a gap).
     ``subpixel=False`` rounds the measured positions to whole output pixels and rows.
@@ -2101,7 +2113,7 @@ def roi_shape_check(rois, geometry, min_px=6, n_bins=8):
             'slope_corrected': slope_c, 'bins': bins}
 
 
-def stitch_report(session, mode='crossfade', seam='fit', n_frames=300, min_agreement=0.7, on_disagreement='warn',
+def stitch_report(session, mode='crossfade', seam='auto', n_frames=300, min_agreement=0.7, on_disagreement='warn',
                   subpixel=True, old_overlap_px=None, out_png=None, ramp='select'):
     """Plan and apply the stitching on the mean of sampled raw frames, print what was found, and save a figure that
     compares it with the cut-and-butt stitching used so far."""
@@ -2151,8 +2163,11 @@ def stitch_report(session, mode='crossfade', seam='fit', n_frames=300, min_agree
         print('   ramp mode "%s": %s. Dimming left in the stitched plane: %.1f%% of its pixels are below 0.9 of full '
               'brightness, the dimmest at %.2f'
               % (info['ramp'], {'select': 'no value rescaled, full-brightness copy taken where one exists',
+                                'lines': 'as select, then every dimmed sample left replaced by the mean of the '
+                                         'full-brightness lines above and below it',
+                                'drop': 'as select, then every column that still holds a dimmed sample emptied',
                                 'correct': 'every frame flat-fielded', 'none': 'gain ignored'}[info['ramp']],
-                 100 * float(np.mean(left < 0.9)), float(left.min())))
+                 100 * float(np.mean(left < 0.9)), float(np.nanmin(left))))
     if info['disagree']:
         print('   WARNING: %d seam(s) disagree below %.2f' % (len(info['disagree']), min_agreement))
     fig, ax = plt.subplots(2, 2, figsize=(16, 11), gridspec_kw={'width_ratios': [2.2, 1]})
@@ -2191,10 +2206,10 @@ def main():
     ap.add_argument('--stitch', action='store_true', help='plan and show the stitching instead of the geometry report')
     ap.add_argument('--overlap-mode', default='crossfade', choices=OVERLAP_MODES,
                     help='how the two copies of the tissue in an overlap are combined (see overlap_weights)')
-    ap.add_argument('--seam', default='fit',
-                    help="'fit' (match shared columns), 'register' (register the shared tissue), 'falloff' (one overlap "
-                         "from the fall-off of similarity; also for strips that touch), 'auto' (register, else falloff), "
-                         "'nominal' (header layout), or an overlap in um")
+    ap.add_argument('--seam', default='auto',
+                    help="'auto' (default: register the shared tissue, and where no seam shows any, one spacing from the "
+                         "fall-off of similarity), 'register', 'falloff', 'fit' (match shared columns, the default until "
+                         "2026-12-29), 'nominal' (header layout), or an overlap in um")
     ap.add_argument('--no-subpixel', action='store_true', help='round seam positions and row offsets to whole pixels')
     ap.add_argument('--min-agreement', type=float, default=0.7,
                     help='lowest correlation between the two copies in an overlap before a blending mode complains')

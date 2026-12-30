@@ -403,7 +403,10 @@ def test_registration_finds_nothing_where_strips_touch_or_leave_a_gap(overlap):
 
 @pytest.mark.parametrize('overlap, method', [(7.0, 'register'), (-4.0, 'falloff')])
 def test_seam_auto_registers_shared_tissue_and_falls_back_on_the_fall_off(monkeypatch, overlap, method):
-    """plan_session(seam='auto'): registration where the strips share tissue, the fall-off estimate where none do."""
+    """plan_session(seam='auto'): registration where the strips share tissue, the fall-off estimate where none do.
+    'auto' is the default (DH, 2026-12-29), so one rule places the strips of every recording."""
+    import inspect
+    assert inspect.signature(mg.plan_session).parameters['seam'].default == 'auto'
     halves, width, dark = noisy_halves(np.random.default_rng(95), overlap)
     settings = {'strip_px': np.array([N, halves.shape[2]]), 'strip_um': np.array([width, float(halves.shape[2])]),
                 'resolution_umpx': np.array([1.0, 1.0]), 'fill_fraction_temporal': F, 'fill_fraction_source': 'test'}

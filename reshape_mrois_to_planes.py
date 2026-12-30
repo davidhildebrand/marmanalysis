@@ -60,18 +60,19 @@ parser.add_argument('--ramp', default='select', choices=['select', 'lines', 'dro
 parser.add_argument('--ramp_threshold', type=float, default=0.9,
                     help="With --ramp lines or drop: a sample counts as dimmed when it kept less than this share of "
                          "full brightness. [optional, default: 0.9]")
-parser.add_argument('--seam', default='fit',
+parser.add_argument('--seam', default='auto',
                     help="With --undistort: where neighbouring strips sit. Every method but 'nominal' and a number "
-                         "measures the seams from this recording's own frames. 'fit' measures every seam by matching "
-                         "the columns the two strips share (needs strips that overlap; a seam it cannot measure gets "
-                         "the header layout); 'register' measures every seam by registering the tissue both strips "
-                         "show to a fraction of a pixel (unbiased where 'fit' reads 0.2 to 0.5 um high; needs strips "
-                         "that overlap by about 3 raw pixels or more); 'falloff' measures ONE overlap for all seams "
-                         "from how fast the tissue's texture loses its similarity with distance, which also works for "
-                         "strips that only touch or leave a gap; 'auto' is 'register' where the strips share tissue "
-                         "and 'falloff' where none do, so it fits every strip layout; 'nominal' uses the header "
-                         "layout; a number is an overlap in um for every seam (negative: a gap). The *_stitch.json "
-                         "records the method used and what it measured. [optional, default: fit]")
+                         "measures the seams from mean images of this recording's own raw frames. 'auto' is one rule "
+                         "for every recording: 'register' where the strips share tissue and 'falloff' where no seam "
+                         "does, so it fits every strip layout; 'register' measures every seam by registering the "
+                         "tissue both strips show to a fraction of a pixel (needs strips that overlap by about 3 raw "
+                         "pixels or more); 'falloff' measures ONE overlap for all seams from how fast the tissue's "
+                         "texture loses its similarity with distance, which also works for strips that only touch or "
+                         "leave a gap; 'fit', the default until 2026-12-29, measures every seam by matching the "
+                         "columns the two strips share (reads 0.2 to 0.5 um high and needs about 7 um of overlap; a "
+                         "seam it cannot measure gets the header layout); 'nominal' uses the header layout; a number "
+                         "is an overlap in um for every seam (negative: a gap). The *_stitch.json records the method "
+                         "used and what it measured. [optional, default: auto]")
 parser.add_argument('--refine_seams', action='store_true',
                     help="With --undistort --seam fit: move each seam to where its two copies agree best. This was "
                          "done by default until 2026-12-29 and is biased (it lands 1.6 um too low on synthetic strips "
@@ -166,7 +167,9 @@ sp = source_path + os.path.sep
 final_dtype = np.dtype(opts.output_dtype).type
 if opts.undistort:
     # Every option that changes the pixels of the movie is in its name, so that two movies made differently can sit
-    # side by side and an extraction's ops say which one it read. Defaults add nothing (the names of earlier movies).
+    # side by side and an extraction's ops say which one it read. A name without an option means what it meant when
+    # the first movies were written. So the seam method is named unless it is 'fit', the default until 2026-12-29:
+    # a movie made with today's default carries '_seamauto', and a name without '_seam' stays a column-matched one.
     preproc_tag = 'undist_{}'.format(opts.overlap_mode) + ('' if opts.ramp == 'select' else '_ramp{}'.format(opts.ramp))
     if opts.ramp in ('lines', 'drop') and opts.ramp_threshold != 0.9:
         preproc_tag += 'thr{:g}'.format(opts.ramp_threshold).replace('.', 'p')
