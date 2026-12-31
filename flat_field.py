@@ -31,21 +31,29 @@ the ramp columns before and after, against its value in the strip interior, and 
 WHAT THE PICTURE THEN SHOWS, AND WHAT TO SAY IN ITS LEGEND.
   - It is the recorded mean image divided by the measured brightness of the scan. Say so ("display only").
   - With 'band' the columns between two strips look like tissue. They are NOT: they are the outermost raw pixel of
-    the nearer strip, stretched over the gap (5 um per seam in Curly20231103d162355tUTC). The picture is continuous
-    across tissue that was never imaged. Mark the seams, or say that strips leave a gap of that size.
+    the nearer strip, stretched over the gap. The picture is continuous across tissue that was never imaged. Mark
+    the seams, or say that strips leave a gap of that size. The gap is not a setting: it is MEASURED for each
+    recording when the movie is stitched (reshape --seam auto) and read here from the movie's *_stitch.json
+    (``seam_overlaps_um`` in the result, printed by the command line; about 5 um per seam in
+    Curly20231103d162355tUTC). For strips that leave a gap that measurement is ONE value for all seams of the
+    recording, good to a micron or two (mroi_geometry.pooled_falloff), so quote it as "about".
   - The outermost 5 um of every strip are multiplied by up to 1 / ``floor`` (about 3 where the scan kept a third of
     its brightness), and their noise with them: the edge of a strip is grainier than its interior.
   - It applies to the mean image of the registered movie this extraction made. Another image (a single frame, a
     maximum projection, the mean of another registration) needs its own divisor.
 
-WHY IT IS NOT USED FOR DETECTION OR FOR DATA (tested on Curly20231103d162355tUTC, 3 um pixels, 2026-12-30;
-mROI_undistort_stitch_study.md, "Test with traces"). Cellpose on the 'band' image finds 862 more ROIs (14,379 against
-13,517), and they carry no measurable signal: tuned ROIs 99 against 98, and of the 846 ROIs gained within 33 um of a
-strip edge 1 is tuned where 8 are expected at the rate of their neighbors. The costs: masks next to a seam grow into
-the band (378 against 306 um2 within 8 um of a seam center), which is tissue no strip imaged; about 5% of the ROIs
-change far from any strip edge, where the image is unchanged, because the detection normalizes over the whole
-image; and the extra ROIs are extra tests without extra signal. Dividing a MOVIE by this map would in addition weight
-the dimmest, noisiest pixels of every ROI at a strip edge up. So: pictures only.
+WHY IT IS NOT USED FOR DETECTION (tested on Curly20231103d162355tUTC, 3 um pixels, 2026-12-30;
+mROI_undistort_stitch_study.md, "Test with traces"). Not because it was shown to do harm: because it was shown to
+gain nothing. Cellpose on the 'band' image finds 862 more ROIs (14,379 against 13,517), and they carry no measurable
+signal: tuned ROIs 99 against 98, and of the 846 ROIs gained within 33 um of a strip edge 1 is tuned where 8 are
+expected at the rate of their neighbors. What it changes besides: masks next to a seam grow into the band (378
+against 306 um2 within 8 um of a seam center), so their outline and area cover tissue no strip imaged, while their
+traces are a little dimmer (8%) and a little LESS noisy (12%) and no less reliable; about 5% of the ROIs are
+exchanged for others far from any strip edge, where the image is unchanged, because the detection normalizes over
+the whole image, so ROI identities do not carry over from an as-recorded extraction. ROIs that both detections hold
+give the same trace (r 0.99). A detection option would also need the driver to stop between registration and
+detection. Dividing a MOVIE by this map is a different thing and is not offered: it would weight the dimmest,
+noisiest pixels of every ROI at a strip edge up.
 
 LIMITS. Built for recordings whose strips do not overlap and sit on the same rows (strips that touch or leave a gap),
 stitched with ramp 'select' or 'none'. Where strips overlap, 'select' has already taken the full-brightness copy, and
@@ -317,12 +325,16 @@ def flat_field_mean_image(session, plane, kind='band', raw_frames=RAW_FRAMES, fl
               'falloff_right': common[len(common) - 1 - k].copy(), 'n_ramp_columns': int(ramp_cols.sum()),
               'n_band_columns': int(between.sum()), 'striping_by_sign': scores}
     return {'image': image.astype(np.float32), 'recorded': recorded.astype(np.float32), 'divisor': by.astype(np.float32),
-            'kind': kind, 'dark': dark, 'x_shift_sign': sign, 'checks': checks}
+            'kind': kind, 'dark': dark, 'x_shift_sign': sign, 'checks': checks, 'seam_overlaps_um': overlaps,
+            'seam_method': stitch.get('seam_method', stitch.get('seam'))}
 
 
 def print_checks(result):
     c = result['checks']
     print("flat-field '%s' of the mean image (x shift of the registration read as %+d)" % (result['kind'], result['x_shift_sign']))
+    gaps = -np.asarray(result['seam_overlaps_um'], float)
+    print('   space between neighboring strips as measured when the movie was stitched (seam method %s), um per seam: %s'
+          % (result['seam_method'], ' '.join('%.2f' % g for g in gaps)))
     print('   fall-off measured on the outermost raw pixels, edge pixel first (share of full brightness): left edge %s, '
           'right edge %s' % (np.round(c['falloff_left'], 3), np.round(c['falloff_right'], 3)))
     print('   striping of alternate lines at the %d columns the ramp dims (RMS of log(dim lines / other lines)): %.4f as '
@@ -355,6 +367,7 @@ def main():
     os.makedirs(os.path.dirname(base), exist_ok=True)
     np.savez_compressed(base + '.npz', image=result['image'], recorded=result['recorded'], divisor=result['divisor'],
                         kind=result['kind'], dark=result['dark'], x_shift_sign=result['x_shift_sign'],
+                        seam_overlaps_um=result['seam_overlaps_um'], seam_method=str(result['seam_method']),
                         **{'check_' + key: value for key, value in result['checks'].items() if key != 'striping_by_sign'})
     low, high = np.percentile(result['image'], [1.0, 99.7])              # ONE gray scale for both pictures
     for name, image in (('recorded', result['recorded']), ('flat', result['image'])):
