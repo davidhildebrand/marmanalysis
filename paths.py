@@ -68,6 +68,9 @@ SESSIONS = {
                                    'stimImagesSongFOBonly'),
     'Curly20231103d162355tUTC': ('Curly', '20231103d', '162355tUTC*ImagesFOBmin*'),   # FOBmin, 3 mm field
     'Curly20240130d172813tUTC': ('Curly', '20240130d', '172813tUTC*'),                # PD/MT border, 3 mm field
+    'Louwho20240616d172850tUTC': ('Louwho', '20240616d',                    # gratings, 0.64 x 1.5 mm field, 2 um pixels
+                                  '172850tUTC_SP_depth250um_fov0636x1500um_res2p00x2p00umpx_fr10p334Hz_pow028p4mW_'
+                                  'stimMultimodalGratings'),
 }
 
 _config_cache = {}
