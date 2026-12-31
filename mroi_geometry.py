@@ -371,6 +371,68 @@ def bidirectional_offset(image, max_shift=4):
 
 
 # --------------------------------------------------------------------------------------------------- the seams ----
+def suite2p_line_shift(frames, column_blocks=None, reach=10, chunk=20):
+    """The whole-pixel shift between odd and even lines that suite2p would estimate from ``frames`` (n, rows,
+    columns), measured the way suite2p does (registration/bidiphase.py compute, 0.14.4, ported line for line): the
+    phase correlation along x between every odd line and the even line above it, averaged over the lines and the
+    frames, and the lag of its largest value within ``reach`` pixels. With ``ops['do_bidiphase']`` suite2p moves the
+    ODD lines of every frame by this many pixels before it registers them.
+
+    ``column_blocks``: None measures over whole lines, as suite2p does. A list of (first, last + 1) column ranges
+    measures inside each range on its own and averages the correlation curves: with the middle of every scan strip
+    (strip_interior_blocks) the estimate no longer sees the strip edges, where the start of every sweep is dim on
+    one line parity and so shifts the bright part of a strip between odd and even lines without any offset in the
+    tissue (found 2026-12-30: suite2p estimated 1 px for the Curly20231103d162355tUTC `select` movie at 1.5 um,
+    whose lines the stitch had aligned to 0.02 px).
+
+    ``frames`` may also be an iterable of arrays (m, rows, columns), read one after another, so that a caller never
+    holds more than one of them (the correlation is an average over frames, so the pieces add up exactly). An array
+    is itself taken ``chunk`` frames at a time.
+
+    Returns a dict: ``shift`` (int, suite2p's value), ``curve`` (the correlation at the lags -reach..reach in the
+    order suite2p searches them, so that shift = -(argmax - reach)), ``subpixel`` (the same peak refined with a
+    parabola: how close the whole-pixel decision was), and ``n_frames``."""
+    if hasattr(frames, 'shape'):
+        pieces = (frames[s:s + chunk] for s in range(0, len(frames), chunk))
+    else:
+        pieces = iter(frames)
+    total, weight, n_frames = np.zeros(2 * reach + 1), 0.0, 0
+    for piece in pieces:
+        piece = np.asarray(piece)
+        blocks = [(0, piece.shape[2])] if column_blocks is None else [(int(a), int(b)) for a, b in column_blocks]
+        for a, b in blocks:
+            part = np.asarray(piece[:, :, a:b], np.float32)
+            lx = part.shape[2]
+            if lx < 2 * reach + 2:
+                continue
+            d1 = np.fft.fft(part[:, 1::2, :], axis=2)
+            d1 /= np.abs(d1) + 1e-5
+            d2 = np.conj(np.fft.fft(part[:, ::2, :], axis=2))
+            d2 /= np.abs(d2) + 1e-5
+            d2 = d2[:, :d1.shape[1], :]
+            cc = np.fft.fftshift(np.real(np.fft.ifft(d1 * d2, axis=2)).mean(axis=1).mean(axis=0))
+            total += cc[-reach + lx // 2:reach + 1 + lx // 2] * len(part)
+            weight += len(part)
+        n_frames += len(piece)
+    if not weight:
+        raise ValueError('no frames, or no column block wide enough for a search of %d pixels' % reach)
+    curve = total / weight
+    k = int(np.argmax(curve))
+    fine = float(k)
+    if 0 < k < len(curve) - 1:
+        denom = curve[k - 1] - 2 * curve[k] + curve[k + 1]
+        fine += 0.5 * (curve[k - 1] - curve[k + 1]) / denom if denom else 0.0
+    return {'shift': -(k - reach), 'curve': curve, 'subpixel': -(fine - reach), 'n_frames': n_frames}
+
+
+def strip_interior_blocks(n_columns, n_strips, margin=0.2):
+    """Column ranges (first, last + 1) of the middle of every scan strip in a plane of ``n_columns`` columns made
+    of ``n_strips`` strips side by side: each strip without ``margin`` of its width at either edge. The strips are
+    taken as equally wide (cut columns and gaps of a few um are small against the margin)."""
+    pitch = n_columns / float(n_strips)
+    return [(int(round((i + margin) * pitch)), int(round((i + 1 - margin) * pitch))) for i in range(n_strips)]
+
+
 def seam_fit(left, right, fill_fraction_temporal, width, margin=28, max_dy=4, min_corr=0.3, n_parts=4):
     """Where does the right strip sit relative to the left one? ``left`` and ``right`` are high-passed mean images of
     two adjacent RAW strips.

@@ -422,6 +422,49 @@ def test_seam_auto_registers_shared_tissue_and_falls_back_on_the_fall_off(monkey
         assert info['seam_method'] == 'header' and np.all(plan['overlaps'] == 0)
 
 
+def test_suite2p_line_shift_is_suite2ps_estimate_and_takes_frames_in_pieces():
+    """suite2p_line_shift is a port of suite2p's own estimate of the odd/even line offset (checked against
+    suite2p.registration.bidiphase.compute in tmp/check_line_shift_port.py): a whole-pixel value with suite2p's sign,
+    the number of pixels suite2p would move the odd lines by, which undoes the offset."""
+    rng = np.random.default_rng(3)
+    base = ndimage.gaussian_filter(rng.standard_normal((30, 120, 280)), (0, 3, 3)) * 400 + 300
+    for true in (-2, 0, 1, 3):
+        frames = base + 20 * rng.standard_normal(base.shape)
+        frames[:, 1::2] = np.roll(frames[:, 1::2], true, axis=2)          # content of odd lines `true` px to the right
+        found = mg.suite2p_line_shift(frames.astype(np.int16))
+        assert found['shift'] == -true and abs(found['subpixel'] + true) < 0.1 and found['n_frames'] == 30
+    # frames handed over in pieces give the same curve as the whole array
+    whole = mg.suite2p_line_shift(frames)
+    pieces = mg.suite2p_line_shift(frames[i:i + 7] for i in range(0, 30, 7))
+    assert np.allclose(whole['curve'], pieces['curve']) and pieces['n_frames'] == 30
+    # the middle of every strip, and the same answer there when the offset is real
+    assert mg.strip_interior_blocks(700, 7)[:2] == [(20, 80), (120, 180)] and len(mg.strip_interior_blocks(700, 7)) == 7
+    assert mg.suite2p_line_shift(frames, column_blocks=mg.strip_interior_blocks(280, 2))['shift'] == -3
+    with pytest.raises(ValueError):
+        mg.suite2p_line_shift(frames, column_blocks=[(0, 8)])
+
+
+@pytest.mark.parametrize('pixel', [1.0, 0.5])
+def test_the_dim_sweep_start_alone_gives_suite2p_a_line_shift_that_is_not_there(pixel):
+    """Strips with NO offset between their lines, touching, with the start of every sweep dim on one line parity. Kept
+    in the plane (ramp 'select'), the dim samples make the bright part of a strip start later on one parity and end
+    earlier on the other, and suite2p's estimate over whole lines comes out at a pixel or more: it would move the odd
+    lines of every frame. Inside the strips the same estimate is 0, and so it is over whole lines once the dim samples
+    are filled ('lines'). This is why process_with_suite2p.py turns suite2p's own line shift off for a movie whose
+    lines the stitch has aligned (--bidiphase auto), found on Curly20231103d162355tUTC, 2026-12-30."""
+    strips, view, left, width = scene_and_strips(np.random.default_rng(1), overlaps=(0.0, 0.0), row_offsets=(0.0, 0.0))
+    raw, dark, level = ramped(strips, level=20.0)
+    gain = mg.edge_gain(raw, dark)
+    found = {}
+    for mode in ('select', 'lines'):
+        plan = mg.stitch_plan(N, F, width, (0.0, 0.0), pixel, 'crossfade', gain=gain, dark=dark, ramp=mode)
+        frames = mg.stitch(raw.copy(), plan)[None]
+        inside = mg.strip_interior_blocks(frames.shape[2], 3)
+        found[mode] = (mg.suite2p_line_shift(frames)['shift'], mg.suite2p_line_shift(frames, column_blocks=inside)['shift'])
+    assert found['select'][0] != 0 and found['select'][1] == 0
+    assert found['lines'] == (0, 0)
+
+
 def test_frame_halves_and_fill_fraction_from_the_pixel_count():
     frames = np.arange(24, dtype=float).reshape(6, 2, 2)
     halves = mg.frame_halves(frames)

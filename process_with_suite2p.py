@@ -90,6 +90,13 @@ parser.add_argument('--neuropil-own-strip', action='store_true',
                          'scanned 31 to 43 ms before or after the ROI (2pRAM strips). Removes the sign flip of pair '
                          'correlations at the seams of 3 um/px sessions; not a suite2p option; needs an HDF5 movie '
                          'and any shape but the rectangle. See neuropil_masks.py. [default: off]')
+parser.add_argument('--bidiphase', type=str, default='auto', choices=['auto', 'on', 'off'],
+                    help="suite2p's own correction of the offset between odd and even lines: it estimates a whole-pixel "
+                         "offset from the first frames and moves the odd lines of EVERY frame by it. 'on' = let suite2p "
+                         "do that, as in every extraction made before 2026-12-30; 'off' = never; 'auto' = off for an "
+                         "--undistort movie, whose lines reshape_mrois_to_planes.py has already aligned to a fraction "
+                         "of a pixel in raw-pixel space, and on for every other movie. For an --undistort movie the "
+                         "offset suite2p would have found is measured and printed either way. [default: auto]")
 parser.add_argument('--indicator', type=str, default='jGCaMP8s',
                     help="indicator for the tau lookup, e.g. 'jGCaMP8s', 'ribo-jGCaMP8s', 'soma-jGCaMP8s'. [default: jGCaMP8s]")
 parser.add_argument('--tag', type=str, default='', help='extra suffix appended to save_folder (e.g. a sweep label).')
@@ -138,6 +145,7 @@ md = sessionio.load_metadata(source_path)
 # pixel_x_per_y = x pixel size / y pixel size. It sets the cell diameter along x, the number of pixels a neuropil mask
 # must hold (the same area of tissue as with square pixels), and the shape of the 'circle' neuropil mask.
 pixel_x_per_y = 1.0
+stitch = None  # the movie's stitch record, for an --undistort movie only
 stitch_json = os.path.splitext(source_preproc)[0] + '_stitch.json'
 if os.path.isfile(stitch_json):
     import json
@@ -204,7 +212,47 @@ db['mesoscan'] = False  # Load json file containing mesoscope metadata.
 # db['frames_include'] = -1  # Process only a subset of # frames.
 
 # - Bidirectional phase offset settings
-ops['do_bidiphase'] = True
+# With do_bidiphase suite2p estimates ONE whole-pixel offset between odd and even lines from the first nimg_init
+# frames (phase correlation over whole lines) and, if it is not 0, moves the odd lines of EVERY frame by it before
+# registering. For a classic movie that is the only correction of the line offset there is (suite2p applied 1 px in
+# 174 of the 414 extractions that existed on 2026-12-30). An --undistort movie is different: the reshape step has
+# already aligned the lines in raw-pixel space to a fraction of a pixel (its *_stitch.json records line_offset_px),
+# so suite2p's estimate can only be 0 or wrong. It WAS wrong once: 1 px (1.5 um) for the Curly20231103d162355tUTC
+# `select` movie at 1.5 um, driven by the strip edges, where the start of every sweep is dim on one line parity
+# (mroi_geometry.suite2p_line_shift). Hence --bidiphase auto: off for a movie whose lines the stitch aligned.
+lines_aligned_by_stitch = stitch is not None and stitch.get('line_offset_px') is not None
+ops['do_bidiphase'] = (not lines_aligned_by_stitch) if opts.bidiphase == 'auto' else (opts.bidiphase == 'on')
+print("suite2p's own line shift (do_bidiphase): {} (--bidiphase {}{}).".format(
+    'ON' if ops['do_bidiphase'] else 'OFF', opts.bidiphase,
+    ', the stitch aligned the lines of this movie' if lines_aligned_by_stitch else ''))
+if lines_aligned_by_stitch and ppext in ('.h5', '.hdf5'):
+    # Measure what suite2p would have estimated, the way suite2p does, on the frames it would use: over whole lines
+    # (its own answer) and inside the middle of every strip (the answer without the strip edges). An offset that
+    # shows inside the strips is real and means the stitch left the lines misaligned: that is warned about.
+    import h5py
+    import mroi_geometry
+    n_strips = len(stitch.get('overlaps_um', [])) + 1
+    with h5py.File(source_preproc, 'r') as movie_file:
+        movie = movie_file[db['h5py_key']]
+        picked = np.linspace(0, movie.shape[0], 1 + min(500, movie.shape[0]), dtype=int)[:-1]
+        interior = mroi_geometry.strip_interior_blocks(movie.shape[2], n_strips)
+
+        def movie_chunks():
+            for start in range(0, len(picked), 20):
+                yield np.stack([movie[int(i)] for i in picked[start:start + 20]])
+
+        whole_lines = mroi_geometry.suite2p_line_shift(movie_chunks())
+        inside_strips = mroi_geometry.suite2p_line_shift(movie_chunks(), column_blocks=interior)
+    print('Line shift measured as suite2p does, on {} frames: {:+d} px over whole lines (peak at {:+.2f} px), '
+          '{:+d} px inside the strips (peak at {:+.2f} px).'.format(
+              whole_lines['n_frames'], whole_lines['shift'], whole_lines['subpixel'], inside_strips['shift'],
+              inside_strips['subpixel']))
+    if inside_strips['shift'] != 0:
+        warn('a line offset of {:+d} px shows INSIDE the strips of this --undistort movie: the stitch did not align '
+             'its lines. Check the movie before trusting this extraction.'.format(inside_strips['shift']))
+    elif whole_lines['shift'] != 0 and ops['do_bidiphase']:
+        warn('suite2p will move the odd lines of every frame by {:+d} px although no offset shows inside the strips '
+             '(--bidiphase on). The estimate comes from the strip edges.'.format(whole_lines['shift']))
 # db['bidiphase'] = 0
 # db['bidi_corrected'] = False  # Do bidirectional scan correction during registration?
 
