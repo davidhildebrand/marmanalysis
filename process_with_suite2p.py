@@ -315,6 +315,10 @@ ops['maxregshiftNR'] = 5.0  # Max non-rigid pixel shift relative to rigid result
 # - Cell detection settings
 # Anatomical cell detection settings to use cellpose to detect ROIs (if anatomical_only > 0)
 #     Options for anatomical_only are: 1 = max_proj / mean_img, 2 = mean_img, 3 = mean_img_enhanced, 4 = max_proj
+# The image cellpose sees is suite2p's own, as recorded. The flat-fielded mean image of flat_field.py (dim strip edges
+# of an --undistort movie divided out) is an image output for figures and deliberately NOT a detection option here
+# (DH, 2026-12-31): tested on Curly20231103d162355tUTC it added 862 ROIs with no signal and no tuned ones, with no
+# harm to traces shown either. The numbers are in the comment above flat_field.flat_field_mean_image.
 ops['anatomical_only'] = 3 if opts.anatomical_only is None else opts.anatomical_only
 if ops['anatomical_only'] > 0:
     if md['fov']['neurondiameter_px'] is not None:

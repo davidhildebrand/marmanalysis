@@ -216,6 +216,24 @@ def divisor(kind, light, share, inside, centres, shape, floor=FLOOR):
     return blocks_to_pixels(per_block, centres, shape)
 
 
+# AN IMAGE OUTPUT ONLY, NOT A DETECTION OPTION (DH's decision, 2026-12-31). The image returned below is for figures.
+# It is deliberately not offered to suite2p / Cellpose as the image to detect ROIs on, and process_with_suite2p.py has
+# no option for it. Why, from the test on Curly20231103d162355tUTC (3 um pixels, 2026-12-30, traces extracted from
+# one registered movie for a detection on the recorded image and one on the 'band' image):
+#   - It gains nothing measurable. Cellpose finds 862 more ROIs on the flat-fielded image (14,379 against 13,517),
+#     nearly all at the strip edges, and they carry no signal: tuned ROIs 99 against 98 (selectivity ANOVA at
+#     p < 0.001), and 1 of the 846 ROIs gained within 33 um of a strip edge is tuned where 8 would be at the rate of
+#     their neighbors. As recorded, TUNED ROIs per mm2 are not lower near the seams. Only untuned ROIs are.
+#   - It was NOT shown to harm a trace: masks next to a seam come out a little dimmer (8%), a little less noisy
+#     (12%), and no less reliable. So this is "no gain", not "damage".
+#   - It does change things nobody asked for: masks next to a seam grow into the band between the strips, tissue
+#     that no strip imaged (378 against 306 um2 within 8 um of a seam center), and about 5% of the ROIs far from any
+#     strip edge are exchanged for others, because the detection normalizes over the whole image. ROI identities
+#     would not carry over from an as-recorded extraction.
+#   - It would cost a driver that stops between registration and detection, since the divisor needs the
+#     registration shifts.
+# One session, one pixel size, weak tuning: if a recording with dim strip edges and strong tuning there turns up,
+# the test is worth repeating (scratch chain: tmp/run_band_traces_test.py) before changing this.
 def flat_field_mean_image(session, plane, kind='band', raw_frames=RAW_FRAMES, floor=FLOOR, mean_strips=None):
     """The mean image of a registered --undistort movie with the dimming of the strip edges divided out, FOR A
     PICTURE (see the module docstring for what it shows and why no data goes through it).
