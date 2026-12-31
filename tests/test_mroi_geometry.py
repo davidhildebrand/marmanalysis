@@ -276,6 +276,27 @@ def ramped(strips, dark=30.0, level=6.0):
     return raw, dark, level
 
 
+def test_line_offset_is_taken_from_the_middle_of_the_strips_because_the_ramp_pulls_whole_strips_off():
+    """The start of every sweep is dim on one line parity. Over a whole strip that edge pulls the measured odd/even
+    line offset far from the offset of the tissue, the more so the brighter the strip is against its texture. The
+    middle of the strip reads it right, so that is what the stitch takes (found on Cadbury20221016d152643tUTC,
+    2026-12-30: -0.57 px over whole strips, -0.15 px inside, and the stitch had over-corrected by the difference)."""
+    rng = np.random.default_rng(0)
+    x = np.arange(N) + 4.5
+    strips = []
+    for _ in range(3):
+        tex = texture(rng, 300, N + 8)
+        img = sample(tex, x)
+        img[1::2] = sample(tex[1::2], x - 0.15)                  # content of odd lines sits 0.15 px to the right
+        strips.append(img)
+    strips = np.stack(strips)
+    raw, dark, level = ramped(strips, level=20.0)
+    assert abs(mg.strip_line_offset(strips) - 0.15) < 0.08       # no ramp: fine either way
+    assert abs(np.median([mg.bidirectional_offset(m) for m in strips]) - 0.15) < 0.08
+    assert abs(np.median([mg.bidirectional_offset(m) for m in raw]) - 0.15) > 1.0     # ramp, whole strips: far off
+    assert abs(mg.strip_line_offset(raw) - 0.15) < 0.08          # ramp, middle of the strips: right
+
+
 def test_ramp_lines_and_drop_get_rid_of_the_dimmed_samples_where_strips_only_touch():
     """Strips that only touch have no second copy for 'select' to take, so the dim start of every sweep stays in the
     plane. 'lines' replaces each dimmed line by the full-brightness lines above and below it, without rescaling a
@@ -450,8 +471,8 @@ def test_the_dim_sweep_start_alone_gives_suite2p_a_line_shift_that_is_not_there(
     in the plane (ramp 'select'), the dim samples make the bright part of a strip start later on one parity and end
     earlier on the other, and suite2p's estimate over whole lines comes out at a pixel or more: it would move the odd
     lines of every frame. Inside the strips the same estimate is 0, and so it is over whole lines once the dim samples
-    are filled ('lines'). This is why process_with_suite2p.py turns suite2p's own line shift off for a movie whose
-    lines the stitch has aligned (--bidiphase auto), found on Curly20231103d162355tUTC, 2026-12-30."""
+    are filled ('lines'). This is why process_with_suite2p.py --bidiphase auto goes by the estimate inside the strips
+    (line_shift_plan), found on Curly20231103d162355tUTC, 2026-12-30."""
     strips, view, left, width = scene_and_strips(np.random.default_rng(1), overlaps=(0.0, 0.0), row_offsets=(0.0, 0.0))
     raw, dark, level = ramped(strips, level=20.0)
     gain = mg.edge_gain(raw, dark)
@@ -463,6 +484,79 @@ def test_the_dim_sweep_start_alone_gives_suite2p_a_line_shift_that_is_not_there(
         found[mode] = (mg.suite2p_line_shift(frames)['shift'], mg.suite2p_line_shift(frames, column_blocks=inside)['shift'])
     assert found['select'][0] != 0 and found['select'][1] == 0
     assert found['lines'] == (0, 0)
+
+
+def test_line_shift_plan_goes_by_the_measurement_for_a_classic_and_a_stitched_movie():
+    """--bidiphase auto turns suite2p's line shift on exactly when a whole-pixel offset shows inside the strips, the
+    same for a classic movie and one whose lines the stitch aligned, and warns when it does (DH, 2026-12-30). 'on'
+    and 'off' are checked against the same measurement. A movie that could not be measured goes by its kind."""
+    def measured(shift, peak=None):
+        return {'shift': shift, 'subpixel': float(shift if peak is None else peak), 'n_frames': 500}
+
+    for aligned in (False, True):
+        quiet = mg.line_shift_plan('auto', measured(0), measured(0), aligned)
+        assert not quiet['do_bidiphase'] and quiet['applied'] == 0 and not quiet['warnings']
+        needed = mg.line_shift_plan('auto', measured(1), measured(1), aligned)
+        assert needed['do_bidiphase'] and needed['applied'] == 1
+        assert any('turned ON' in w and 'by +1 px' in w for w in needed['warnings'])
+        assert any('did not align' in w for w in needed['warnings']) == aligned
+        edges = mg.line_shift_plan('auto', measured(1), measured(0), aligned)      # the strip edges alone
+        assert not edges['do_bidiphase'] and not edges['warnings'] and any('OFF although' in n for n in edges['notes'])
+    # suite2p applies ITS estimate over whole lines: said when that is not the offset found inside the strips
+    assert any('will move nothing' in w for w in mg.line_shift_plan('auto', measured(0), measured(1))['warnings'])
+    assert any('by +2 px, not +1 px' in w for w in mg.line_shift_plan('auto', measured(2), measured(1))['warnings'])
+    # the two fixed modes, checked against the measurement
+    forced = mg.line_shift_plan('on', measured(1), measured(0))
+    assert forced['do_bidiphase'] and any('although no whole-pixel offset' in w for w in forced['warnings'])
+    left_in = mg.line_shift_plan('off', measured(1), measured(1))
+    assert not left_in['do_bidiphase'] and any('stays in the movie' in w for w in left_in['warnings'])
+    # a fraction of a pixel that no whole-pixel shift removes: said for a classic movie, warned about for a stitched one
+    classic = mg.line_shift_plan('auto', measured(0), measured(0), needed_px=-0.43)
+    assert any('-0.43 px of line offset stays in the movie' in n for n in classic['notes']) and not classic['warnings']
+    # the offset to a fraction of a pixel decides, not suite2p's estimate inside the strips, which reads small offsets low
+    caught = mg.line_shift_plan('auto', measured(1), measured(0), needed_px=1.04)
+    assert caught['do_bidiphase'] and any('turned ON' in w and 'by +1 px' in w for w in caught['warnings'])
+    half = mg.line_shift_plan('auto', measured(0), measured(0), needed_px=0.57)       # suite2p itself finds nothing
+    assert half['do_bidiphase'] and half['applied'] == 0 and any('will move nothing' in w for w in half['warnings'])
+    assert any('+0.57 px of line offset stays' in n for n in half['notes'])
+    blocked = mg.line_shift_plan('auto', measured(1), measured(1), needed_px=0.02)    # both suite2p estimates wrong
+    assert not blocked['do_bidiphase'] and any('OFF although' in n for n in blocked['notes'])
+    stitched = mg.line_shift_plan('auto', measured(0), measured(0), True, needed_px=-0.43)
+    assert any('should have aligned' in w for w in stitched['warnings'])
+    assert not any('stays' in n for n in mg.line_shift_plan('auto', measured(1), measured(1), needed_px=1.1)['notes'])
+    assert not mg.line_shift_plan('auto', measured(0), measured(0), True, needed_px=0.02)['warnings']
+    # not measured: by the kind of movie
+    assert mg.line_shift_plan('auto')['do_bidiphase'] and mg.line_shift_plan('auto')['applied'] is None
+    assert not mg.line_shift_plan('auto', lines_aligned_by_stitch=True)['do_bidiphase']
+    assert mg.line_shift_plan('on', lines_aligned_by_stitch=True)['do_bidiphase']
+    assert not mg.line_shift_plan('off')['do_bidiphase']
+    with pytest.raises(ValueError):
+        mg.line_shift_plan('maybe')
+
+
+def test_measure_line_shift_reads_a_fraction_of_a_pixel_that_suite2ps_estimate_rounds_away():
+    """One pass over the frames gives suite2p's two whole-pixel estimates (the same as two calls of
+    suite2p_line_shift) and the offset inside the strips to a fraction of a pixel, in suite2p's sign. An offset of
+    0.4 px is 0 to suite2p; the fraction is what tells how much stays in the movie. On a smooth image suite2p's
+    estimate inside the strips also reads a true 1 px as 0, which is why line_shift_plan goes by the fraction."""
+    rng = np.random.default_rng(5)
+    base = ndimage.gaussian_filter(rng.standard_normal((120, 280)), 3) * 400 + 300
+    inside = mg.strip_interior_blocks(280, 2)
+    for true in (0.4, -1.0, -2.0):
+        image = base.copy()
+        image[1::2] = ndimage.shift(base[1::2], (0, true), order=3, mode='nearest')   # odd lines `true` px to the right
+        frames = image[None] + 20 * rng.standard_normal((30,) + image.shape)
+        found = mg.measure_line_shift((frames[i:i + 7] for i in range(0, 30, 7)), 2)
+        assert abs(found['needed_px'] + true) < 0.1 and found['whole_lines']['n_frames'] == 30
+        assert np.allclose(found['whole_lines']['curve'], mg.suite2p_line_shift(frames)['curve'])
+        assert np.allclose(found['inside_strips']['curve'], mg.suite2p_line_shift(frames, column_blocks=inside)['curve'])
+        if true == 0.4:
+            assert found['whole_lines']['shift'] == 0 == found['inside_strips']['shift']
+        if true == -1.0:
+            assert found['inside_strips']['shift'] == 0 and int(np.round(found['needed_px'])) == 1
+    assert mg.measure_line_shift(frames, 2)['needed_px'] == pytest.approx(found['needed_px'])   # an array, in pieces of 20
+    with pytest.raises(ValueError):
+        mg.measure_line_shift(iter([]), 2)
 
 
 def test_frame_halves_and_fill_fraction_from_the_pixel_count():

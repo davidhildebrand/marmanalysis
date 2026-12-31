@@ -370,6 +370,24 @@ def bidirectional_offset(image, max_shift=4):
     return float(shifts[i])
 
 
+def strip_line_offset(mean_strips, margin=0.2):
+    """The odd/even line offset of a recording in raw pixels, from the mean of its raw strips (n_strips, rows, n_px):
+    the median over the strips of bidirectional_offset on the MIDDLE of each strip, without ``margin`` of its width
+    at either edge. This is the offset the stitch removes.
+
+    Why not whole strips (what plan_session did until 2026-12-30): the edges of a strip can read several pixels,
+    because the start of every sweep is dim on one line parity and the outermost pixels are dim on both, and that
+    pulls the whole-strip value away from the offset of the tissue. Cadbury20221016d152643tUTC: -0.15 px in each of
+    the middle three fifths of every strip, -2 to -4 px in the outer fifths, -0.57 over whole strips. Undistorting
+    with -0.57 left -0.56 px between odd and even lines inside the strips, worse than no correction (+0.17), and
+    undistorting with -0.15 left -0.02. Curly20231103d162355tUTC reads 0.43 in every fifth, so nothing changes
+    there."""
+    mean_strips = np.asarray(mean_strips)
+    n_px = mean_strips.shape[-1]
+    a, b = int(round(margin * n_px)), int(round((1.0 - margin) * n_px))
+    return float(np.median([bidirectional_offset(m[:, a:b]) for m in mean_strips]))
+
+
 # --------------------------------------------------------------------------------------------------- the seams ----
 def suite2p_line_shift(frames, column_blocks=None, reach=10, chunk=20):
     """The whole-pixel shift between odd and even lines that suite2p would estimate from ``frames`` (n, rows,
@@ -417,12 +435,52 @@ def suite2p_line_shift(frames, column_blocks=None, reach=10, chunk=20):
     if not weight:
         raise ValueError('no frames, or no column block wide enough for a search of %d pixels' % reach)
     curve = total / weight
+    shift, subpixel = _line_shift_peak(curve, reach)
+    return {'shift': shift, 'curve': curve, 'subpixel': subpixel, 'n_frames': n_frames}
+
+
+def _line_shift_peak(curve, reach):
+    """suite2p's whole-pixel shift from its correlation curve, and the same peak refined with a parabola."""
     k = int(np.argmax(curve))
     fine = float(k)
     if 0 < k < len(curve) - 1:
         denom = curve[k - 1] - 2 * curve[k] + curve[k + 1]
         fine += 0.5 * (curve[k - 1] - curve[k + 1]) / denom if denom else 0.0
-    return {'shift': -(k - reach), 'curve': curve, 'subpixel': -(fine - reach), 'n_frames': n_frames}
+    return -(k - reach), -(fine - reach)
+
+
+def measure_line_shift(frames, n_strips, reach=10, margin=0.2):
+    """Everything line_shift_plan goes by, in ONE pass over ``frames`` (an array (n, rows, columns) or an iterable of
+    such arrays, read one after another): a dict with
+      whole_lines    suite2p_line_shift over whole lines: what suite2p itself will estimate
+      inside_strips  suite2p_line_shift in the middle of each of the ``n_strips`` strips (strip_interior_blocks)
+      needed_px      the line offset inside the strips to a FRACTION of a pixel, in suite2p's sign (how far the odd
+                     lines would have to move): minus the median over the strips of bidirectional_offset on the mean
+                     of the frames, the estimator the stitch aligns the lines with. NaN if no strip is wide enough.
+    Why the third number: the ``subpixel`` peak of suite2p's phase correlation says how close the whole-pixel
+    decision was, but it UNDER-READS a fraction (measured 2026-12-30 on the classic movies: -0.29 px where the stitch
+    measures 0.43 on Curly20231103d162355tUTC, +0.11 px where it measures 0.57 on Cadbury20221016d152643tUTC), so it
+    cannot say how much offset a whole-pixel shift leaves in the movie."""
+    pieces = (frames[s:s + 20] for s in range(0, len(frames), 20)) if hasattr(frames, 'shape') else iter(frames)
+    whole, inside, image, interior, n = 0.0, 0.0, None, None, 0
+    for piece in pieces:
+        piece = np.asarray(piece)
+        if interior is None:
+            interior = strip_interior_blocks(piece.shape[2], n_strips, margin)
+        whole = whole + suite2p_line_shift(piece, reach=reach)['curve'] * len(piece)
+        inside = inside + suite2p_line_shift(piece, column_blocks=interior, reach=reach)['curve'] * len(piece)
+        total = piece.sum(axis=0, dtype=np.float64)
+        image = total if image is None else image + total
+        n += len(piece)
+    if not n:
+        raise ValueError('no frames')
+    out = {}
+    for key, curve in (('whole_lines', whole / n), ('inside_strips', inside / n)):
+        shift, subpixel = _line_shift_peak(curve, reach)
+        out[key] = {'shift': shift, 'curve': curve, 'subpixel': subpixel, 'n_frames': n}
+    offsets = [bidirectional_offset(image[:, a:b] / n) for a, b in interior if b - a >= 24]
+    out['needed_px'] = -float(np.median(offsets)) if offsets else float('nan')
+    return out
 
 
 def strip_interior_blocks(n_columns, n_strips, margin=0.2):
@@ -431,6 +489,103 @@ def strip_interior_blocks(n_columns, n_strips, margin=0.2):
     taken as equally wide (cut columns and gaps of a few um are small against the margin)."""
     pitch = n_columns / float(n_strips)
     return [(int(round((i + margin) * pitch)), int(round((i + 1 - margin) * pitch))) for i in range(n_strips)]
+
+
+def line_shift_plan(mode, whole_lines=None, inside_strips=None, lines_aligned_by_stitch=False, needed_px=None):
+    """Whether suite2p is to apply its own line shift (``ops['do_bidiphase']``), and what to say about it: the
+    decision behind ``process_with_suite2p.py --bidiphase``, kept here so that it can be tested without a movie.
+
+    ``mode``: 'on' = suite2p estimates and applies its shift, as in every extraction made before 2026-12-30. 'off' =
+    never. 'auto' = decided by the MEASUREMENT, the same way for a classic and an --undistort movie: ON exactly
+    when a whole-pixel offset shows inside the strips (DH, 2026-12-30: a classic movie that needs the correction
+    and a stitched one whose lines the stitch failed to align must both be caught, and the user told).
+
+    ``whole_lines`` and ``inside_strips``: the two results of suite2p_line_shift on the frames suite2p would take,
+    over whole lines (what suite2p itself will estimate) and in the middle of every strip (strip_interior_blocks).
+    ``needed_px``: the offset inside the strips to a fraction of a pixel (all three from measure_line_shift).
+    The middle of the strips decides because a scan-phase error moves the odd lines by the same number of pixels
+    everywhere along the line, so a real offset shows there too, while the dim start of every sweep at the strip
+    edges gives suite2p an offset that is not in the tissue (1 px found on Curly20231103d162355tUTC, 1 to 4 px on
+    synthetic strips). WHICH number inside the strips decides: ``needed_px`` rounded to the nearest whole pixel,
+    and suite2p's own estimate there only when ``needed_px`` is missing. suite2p's estimate reads a small offset LOW
+    in narrow blocks (the ends of a block are the same on odd and even lines and correlate at 0 px): on a smooth
+    synthetic image it gave 0 for a true 1 px and 1 for a true 2 px, and on the classic movie of
+    Cadbury20221016d152643tUTC its peak sits at +0.11 px where the stitch measures 0.57. Deciding by it would let a
+    classic movie that needs the shift go uncorrected, which is the case this option is here to catch.
+    All None = the movie could not be measured: 'auto' then falls back to the kind of movie, off if the stitch
+    aligned its lines (``lines_aligned_by_stitch``) and on otherwise.
+
+    suite2p moves whole pixels only, and by ITS estimate over whole lines: turning it on cannot impose the value
+    found inside the strips. Where the two differ, the warning says which one suite2p will apply. A quarter of a
+    pixel or more that stays in the movie after suite2p's shift is said too: for a classic movie that is the normal
+    case (nothing but the --undistort reshape removes a fraction), for a stitched movie it is warned about, because
+    the stitch should have removed it.
+
+    Returns a dict: ``do_bidiphase`` (bool), ``applied`` (px suite2p is expected to move the odd lines by, None if
+    not measured), ``notes`` (lines to print), and ``warnings`` (lines to warn with)."""
+    if mode not in ('auto', 'on', 'off'):
+        raise ValueError("mode must be 'auto', 'on', or 'off', not %r" % (mode,))
+    notes, warnings_ = [], []
+    if whole_lines is None or inside_strips is None:
+        on = (not lines_aligned_by_stitch) if mode == 'auto' else (mode == 'on')
+        if mode == 'auto':
+            notes.append('The line shift of this movie was not measured, so --bidiphase auto goes by the kind of movie: '
+                         '{}.'.format('OFF, the stitch aligned its lines' if lines_aligned_by_stitch else
+                                      'ON, nothing else corrects the line offset of a classic movie'))
+        return {'do_bidiphase': on, 'applied': None, 'notes': notes, 'warnings': warnings_}
+
+    whole, inside = int(whole_lines['shift']), int(inside_strips['shift'])
+    fraction = float(needed_px) if needed_px is not None and np.isfinite(needed_px) else None
+    need = inside if fraction is None else int(np.round(fraction))   # whole pixels the odd lines should move by
+    shown = '{:+d} px'.format(inside) if fraction is None else '{:+.2f} px'.format(fraction)
+    on = (need != 0) if mode == 'auto' else (mode == 'on')
+    applied = whole if on else 0
+    notes.append('Line shift measured as suite2p does, on {} frames: {:+d} px over whole lines (peak at {:+.2f} px), '
+                 '{:+d} px inside the strips (peak at {:+.2f} px).'.format(
+                     whole_lines['n_frames'], whole, whole_lines['subpixel'], inside, inside_strips['subpixel'])
+                 .replace('+0 px', '0 px'))
+    if fraction is not None:
+        notes.append('Line offset inside the strips to a fraction of a pixel, from the mean of the same frames: the odd '
+                     'lines would have to move by {:+.2f} px (nearest whole pixel: {}). This is the number --bidiphase '
+                     'auto goes by.'.format(fraction, '{:+d}'.format(need) if need else '0'))
+    if need != 0:
+        if lines_aligned_by_stitch:
+            warnings_.append('a line offset of {} shows INSIDE the strips of this --undistort movie: the stitch did not '
+                             'align its lines. Check the movie before trusting this extraction.'.format(shown))
+        if not on:
+            warnings_.append('a line offset of {} shows inside the strips and stays in the movie (--bidiphase '
+                             'off).'.format(shown))
+        else:
+            start = ("a line offset of {} shows inside the strips: suite2p's own line shift is turned ON "
+                     "(--bidiphase auto). ".format(shown) if mode == 'auto' else
+                     'a line offset of {} shows inside the strips. '.format(shown))
+            if whole == need:
+                warnings_.append(start + 'suite2p will move the odd lines of every frame by {:+d} px.'.format(whole))
+            elif whole == 0:
+                warnings_.append(start + 'But suite2p estimates over whole lines, finds 0 px there, and will move '
+                                 'nothing: the offset stays in the movie.')
+            else:
+                warnings_.append(start + 'But suite2p estimates over whole lines and will move the odd lines of every '
+                                 'frame by {:+d} px, not {:+d} px. Check the movie.'.format(whole, need))
+    elif whole != 0:
+        if on:
+            warnings_.append('suite2p will move the odd lines of every frame by {:+d} px although no whole-pixel offset '
+                             'shows inside the strips (--bidiphase on). The estimate comes from the strip edges, or from '
+                             'an offset near half a pixel.'.format(whole))
+        else:
+            notes.append("suite2p's own line shift is OFF although suite2p alone would have moved the odd lines of every "
+                         'frame by {:+d} px: no whole-pixel offset shows inside the strips, so that estimate comes from '
+                         'the strip edges, or from an offset near half a pixel. --bidiphase on lets suite2p apply it, as '
+                         'before 2026-12-30.'.format(whole))
+    if fraction is not None and abs(fraction - applied) >= 0.25:
+        if lines_aligned_by_stitch:
+            warnings_.append('about {:+.2f} px of line offset stays in this --undistort movie, whose lines the stitch '
+                             'should have aligned. Check the movie.'.format(fraction - applied))
+        else:
+            notes.append('About {:+.2f} px of line offset stays in the movie: suite2p moves whole pixels only. '
+                         'reshape_mrois_to_planes.py --undistort aligns the lines to a fraction of a pixel.'
+                         .format(fraction - applied))
+    return {'do_bidiphase': on, 'applied': applied, 'notes': notes, 'warnings': warnings_}
 
 
 def seam_fit(left, right, fill_fraction_temporal, width, margin=28, max_dy=4, min_corr=0.3, n_parts=4):
@@ -1612,7 +1767,7 @@ def plan_session(session, mean_strips=None, mode='crossfade', seam='auto', pixel
     pixel = yres if pixel is None else float(pixel)
     if mean_strips is None:
         mean_strips = read_strips(session, n_frames).mean(0)
-    line_offset = float(np.median([bidirectional_offset(m) for m in mean_strips]))
+    line_offset = strip_line_offset(mean_strips)                # the middle of the strips, NOT whole strips
     n = mean_strips.shape[0]
     ramp = ramp_mode(ramp)
     dark = dark_level(session) if dark is None else float(dark)
@@ -1723,7 +1878,7 @@ def analyse(session, n_frames=300, seed=0):
     best, grid, res = fit_fill_fraction(raw_profile, w)
     n_iso = int(round(width / yres))                                  # evenly spaced, square pixels
     mean_raw = strips.mean(0)
-    bidi = [bidirectional_offset(m) for m in mean_raw]
+    bidi = [bidirectional_offset(m[:, int(round(0.2 * w)):int(round(0.8 * w))]) for m in mean_raw]   # strip_line_offset
     und = undistort(strips, f_t, n_iso, line_offset=float(np.median(bidi)))
     und_profile, und_by_strip = pixel_size_profile(und, yres, **kw)
     mean_und = und.mean(0)

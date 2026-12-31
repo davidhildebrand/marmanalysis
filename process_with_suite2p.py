@@ -93,10 +93,14 @@ parser.add_argument('--neuropil-own-strip', action='store_true',
 parser.add_argument('--bidiphase', type=str, default='auto', choices=['auto', 'on', 'off'],
                     help="suite2p's own correction of the offset between odd and even lines: it estimates a whole-pixel "
                          "offset from the first frames and moves the odd lines of EVERY frame by it. 'on' = let suite2p "
-                         "do that, as in every extraction made before 2026-12-30; 'off' = never; 'auto' = off for an "
-                         "--undistort movie, whose lines reshape_mrois_to_planes.py has already aligned to a fraction "
-                         "of a pixel in raw-pixel space, and on for every other movie. For an --undistort movie the "
-                         "offset suite2p would have found is measured and printed either way. [default: auto]")
+                         "do that, as in every extraction made before 2026-12-30; 'off' = never; 'auto' = measure the "
+                         "offset in the middle of every scan strip, to a fraction of a pixel, and let suite2p apply its "
+                         "shift only if that offset rounds to a whole pixel or more, with a warning. suite2p's own "
+                         "estimate, over whole lines and inside the strips, is measured and printed beside it. "
+                         "The same rule for a classic and an --undistort movie. The measurement is printed in every "
+                         "mode (HDF5 movies), and a disagreement with the mode chosen is warned about. A movie that "
+                         "cannot be measured goes by its kind: off if the reshape step aligned its lines (--undistort), "
+                         "on otherwise. [default: auto]")
 parser.add_argument('--indicator', type=str, default='jGCaMP8s',
                     help="indicator for the tau lookup, e.g. 'jGCaMP8s', 'ribo-jGCaMP8s', 'soma-jGCaMP8s'. [default: jGCaMP8s]")
 parser.add_argument('--tag', type=str, default='', help='extra suffix appended to save_folder (e.g. a sweep label).')
@@ -219,40 +223,51 @@ db['mesoscan'] = False  # Load json file containing mesoscope metadata.
 # already aligned the lines in raw-pixel space to a fraction of a pixel (its *_stitch.json records line_offset_px),
 # so suite2p's estimate can only be 0 or wrong. It WAS wrong once: 1 px (1.5 um) for the Curly20231103d162355tUTC
 # `select` movie at 1.5 um, driven by the strip edges, where the start of every sweep is dim on one line parity
-# (mroi_geometry.suite2p_line_shift). Hence --bidiphase auto: off for a movie whose lines the stitch aligned.
+# (mroi_geometry.suite2p_line_shift). A classic movie has the same strip edges, so the same can happen to it.
+# Hence --bidiphase auto goes by a MEASUREMENT and not by the kind of movie (DH, 2026-12-30): the offset is
+# measured the way suite2p does, on the frames it would use, over whole lines (suite2p's own answer) and in the
+# middle of every strip (the answer without the strip edges). suite2p's shift is turned on only if a whole-pixel
+# offset shows inside the strips, with a warning: that catches a classic movie that needs it and a stitched movie
+# whose lines the stitch left misaligned. The rule, the fallback for a movie that cannot be measured, and every
+# message are in mroi_geometry.line_shift_plan. The measurement runs in every mode, so that 'on' and 'off' are
+# checked against it too. It also gives the offset inside the strips to a FRACTION of a pixel, from the mean of the
+# same frames (mroi_geometry.measure_line_shift), and THAT number, rounded to the nearest whole pixel, is what
+# 'auto' goes by: suite2p's estimate reads a small offset low in narrow blocks and would let a real 1 px pass.
+# suite2p moves whole pixels only, so a classic movie keeps whatever fraction it has (about half a pixel in the two
+# sessions measured), and that is printed.
 lines_aligned_by_stitch = stitch is not None and stitch.get('line_offset_px') is not None
-ops['do_bidiphase'] = (not lines_aligned_by_stitch) if opts.bidiphase == 'auto' else (opts.bidiphase == 'on')
-print("suite2p's own line shift (do_bidiphase): {} (--bidiphase {}{}).".format(
-    'ON' if ops['do_bidiphase'] else 'OFF', opts.bidiphase,
-    ', the stitch aligned the lines of this movie' if lines_aligned_by_stitch else ''))
-if lines_aligned_by_stitch and ppext in ('.h5', '.hdf5'):
-    # Measure what suite2p would have estimated, the way suite2p does, on the frames it would use: over whole lines
-    # (its own answer) and inside the middle of every strip (the answer without the strip edges). An offset that
-    # shows inside the strips is real and means the stitch left the lines misaligned: that is warned about.
+if ppext in ('.h5', '.hdf5'):
     import h5py
     import mroi_geometry
-    n_strips = len(stitch.get('overlaps_um', [])) + 1
+    # Scan strips side by side in the plane: from the stitch record, else from the session metadata (1 if neither
+    # says, which measures the middle of the frame).
+    n_strips = (len(stitch['overlaps_um']) + 1 if stitch is not None and stitch.get('overlaps_um') is not None
+                else int(md.get('n_mrois') or 1))
     with h5py.File(source_preproc, 'r') as movie_file:
         movie = movie_file[db['h5py_key']]
-        picked = np.linspace(0, movie.shape[0], 1 + min(500, movie.shape[0]), dtype=int)[:-1]
-        interior = mroi_geometry.strip_interior_blocks(movie.shape[2], n_strips)
+        picked = np.linspace(0, movie.shape[0], 1 + min(500, movie.shape[0]), dtype=int)[:-1]  # ops['nimg_init'] below
 
         def movie_chunks():
             for start in range(0, len(picked), 20):
                 yield np.stack([movie[int(i)] for i in picked[start:start + 20]])
 
-        whole_lines = mroi_geometry.suite2p_line_shift(movie_chunks())
-        inside_strips = mroi_geometry.suite2p_line_shift(movie_chunks(), column_blocks=interior)
-    print('Line shift measured as suite2p does, on {} frames: {:+d} px over whole lines (peak at {:+.2f} px), '
-          '{:+d} px inside the strips (peak at {:+.2f} px).'.format(
-              whole_lines['n_frames'], whole_lines['shift'], whole_lines['subpixel'], inside_strips['shift'],
-              inside_strips['subpixel']))
-    if inside_strips['shift'] != 0:
-        warn('a line offset of {:+d} px shows INSIDE the strips of this --undistort movie: the stitch did not align '
-             'its lines. Check the movie before trusting this extraction.'.format(inside_strips['shift']))
-    elif whole_lines['shift'] != 0 and ops['do_bidiphase']:
-        warn('suite2p will move the odd lines of every frame by {:+d} px although no offset shows inside the strips '
-             '(--bidiphase on). The estimate comes from the strip edges.'.format(whole_lines['shift']))
+        try:
+            measured = mroi_geometry.measure_line_shift(movie_chunks(), n_strips)
+        except ValueError as too_narrow:  # strips narrower than the search: the plan then goes by the kind of movie
+            print('Line shift not measured: {}.'.format(too_narrow))
+            measured = {}
+    line_shift = mroi_geometry.line_shift_plan(opts.bidiphase, measured.get('whole_lines'), measured.get('inside_strips'),
+                                               lines_aligned_by_stitch, measured.get('needed_px'))
+else:
+    import mroi_geometry
+    line_shift = mroi_geometry.line_shift_plan(opts.bidiphase, lines_aligned_by_stitch=lines_aligned_by_stitch)
+ops['do_bidiphase'] = line_shift['do_bidiphase']
+for line in line_shift['notes']:
+    print(line)
+print("suite2p's own line shift (do_bidiphase): {} (--bidiphase {}).".format(
+    'ON' if ops['do_bidiphase'] else 'OFF', opts.bidiphase))
+for line in line_shift['warnings']:
+    warn(line)
 # db['bidiphase'] = 0
 # db['bidi_corrected'] = False  # Do bidirectional scan correction during registration?
 
